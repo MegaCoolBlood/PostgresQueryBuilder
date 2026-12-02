@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
-import { ConnectionConfig, ConnectionManager, connectionSqlOf, customApplicationName, effectiveSslMode } from './connectionManager';
+import { ConnectionConfig, ConnectionManager, connectionSqlOf, connectionThemeColor, customApplicationName, effectiveSslMode } from './connectionManager';
 import { Logger, getErrorMessage } from './logger';
 import { escapeSqlLiteral } from './sqlUtils';
 
@@ -412,6 +412,7 @@ export class PsqlConsole {
         Logger.log('psqlConsole', `Opening ${psqlPath} for connection "${config.name}"`
             + (launch.shellArgs ? ` (console code page switched with: ${launch.shellArgs})` : '')
             + (startup ? ` with the connection SQL through ${startup.psqlrc}` : ''));
+        const color = connectionThemeColor(config);
         let terminal: vscode.Terminal;
         try {
             terminal = vscode.window.createTerminal({
@@ -419,7 +420,8 @@ export class PsqlConsole {
                 shellPath: launch.shellPath,
                 shellArgs: launch.shellArgs,
                 env: buildPsqlEnvironment(config, password, searchPath, startup?.psqlrc),
-                iconPath: new vscode.ThemeIcon('terminal'),
+                iconPath: new vscode.ThemeIcon('terminal', color),
+                color,
                 // Never restore the session after a reload: its environment holds the password.
                 isTransient: true
             });

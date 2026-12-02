@@ -317,6 +317,7 @@ test('PsqlConsole opens psql in a transient terminal with the connection environ
         assert.deepEqual(state.passwordLookups, ['Prod DB']);
         assert.equal(shown, true);
         assert.equal('PSQLRC' in opts.env, false, 'without a connection SQL psql loads the user psqlrc itself');
+        assert.equal(opts.color, undefined);
         assert.deepEqual(psqlHost.written, new Map());
     } finally {
         vscodeStub.window.createTerminal = original;
@@ -427,6 +428,8 @@ test('PsqlConsole applies the connection SQL through a private psqlrc that is re
     const rc = host.written.get('/tmp/pqb-psql-1/psqlrc')!;
     assert.ok(rc.includes("SELECT set_config('search_path', 'app', false)"), 'the override still wins over the connection SQL');
     assert.ok(rc.includes("\\ir '/home/alice/.psqlrc'"), 'the user psqlrc is still loaded');
+    assert.equal(opts.color.id, 'charts.red');
+    assert.equal(opts.iconPath.color.id, 'charts.red');
 
     fireDidCloseTerminal({});
     assert.deepEqual(host.removed, [], 'another terminal closing keeps the files');
