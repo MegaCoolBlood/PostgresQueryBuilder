@@ -218,7 +218,8 @@ const documentListeners = {
     tabs: [] as Array<(event: any) => void>,
     open: [] as Array<(doc: any) => void>,
     change: [] as Array<(event: any) => void>,
-    configuration: [] as Array<(event: any) => void>
+    configuration: [] as Array<(event: any) => void>,
+    terminalClose: [] as Array<(terminal: any) => void>
 };
 
 function registerDocumentListener(bucket: Array<(doc: any) => void>, listener: (doc: any) => void) {
@@ -265,6 +266,13 @@ export function fireDidChangeConfiguration(changed: string[]): void {
 export function fireDidChangeTextDocument(document: any): void {
     for (const l of [...documentListeners.change]) {
         l({ document, contentChanges: [] });
+    }
+}
+
+/** Let a test replay the closing of a terminal to everything that subscribed. */
+export function fireDidCloseTerminal(terminal: any): void {
+    for (const l of [...documentListeners.terminalClose]) {
+        l(terminal);
     }
 }
 
@@ -366,6 +374,7 @@ const vscodeStub = {
         showQuickPick: (_items?: any, _options?: any): Promise<any> => Promise.resolve(undefined),
         createWebviewPanel: (..._args: any[]): any => undefined,
         createTerminal: (_options?: any): any => ({ show() {}, sendText() {}, dispose() {} }),
+        onDidCloseTerminal: (listener: any) => registerDocumentListener(documentListeners.terminalClose, listener),
         terminals: [] as any[],
         createQuickPick: (): any => undefined,
         withProgress: (_options: any, task: (progress: any, token: any) => any): Promise<any> => Promise.resolve(task(

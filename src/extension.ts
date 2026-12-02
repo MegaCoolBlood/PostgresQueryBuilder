@@ -38,7 +38,7 @@ import { formatSqlChecked } from './plpgsqlFormatter';
 import { formatOptionsToRepoConfig } from './repoFormatConfig';
 import { getFormatOptions, isFormatterEnabled } from './formatSettings';
 import { DoubleClickGate } from './doubleClick';
-import { PsqlConsole } from './psqlConsole';
+import { PsqlConsole, removePsqlConsoleFiles } from './psqlConsole';
 import { ExecutableValueRunner } from './executableColumns';
 import { ExportService } from './exportService';
 import { ADD_EXPORT_INSTRUCTION_COMMAND, ExportInstructionAssist } from './exportInstructionAssist';
@@ -811,6 +811,7 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+    removePsqlConsoleFiles();
     if (connectionManager) {
         connectionManager.dispose();
     }
