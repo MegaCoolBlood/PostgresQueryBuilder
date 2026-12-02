@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { SavedQueryStore, SavedQueryParameter, SavedQueryScope, PARAMETER_KINDS, isParameterKind, mergeParameters, normalizeTags, collectTags } from './savedQueryStore';
-import { buildHtmlDocument, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
 import { getDateTimePickerAssets, icon } from './webviewAssets';
 import { getErrorMessage } from './logger';
 import { editSavedQueryTags } from './savedQueryTags';
@@ -127,6 +127,7 @@ export class ManageBookmarksPanel {
         private readonly store: SavedQueryStore
     ) {
         this.panel.webview.html = this.getHtml(this.panel.webview);
+        followActiveConnectionColor(this.panel);
         this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
 
         this.panel.webview.onDidReceiveMessage(async (msg) => {

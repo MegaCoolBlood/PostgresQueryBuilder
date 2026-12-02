@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getNonce, buildCsp, buildHtmlDocument, WEBVIEW_ESCAPE_HTML_JS } from '../webviewUtils';
+import {
+    CONNECTION_COLOR_MESSAGE,
+    buildCsp,
+    buildHtmlDocument,
+    followActiveConnectionColor,
+    getNonce,
+    setActiveConnectionColor,
+    WEBVIEW_ESCAPE_HTML_JS
+} from '../webviewUtils';
 import { getIconSprite, getSharedStyles } from '../webviewAssets';
 
 test('getNonce returns an alphanumeric string', () => {
@@ -107,4 +115,62 @@ test('buildHtmlDocument keeps the CSP intact while injecting the shared assets',
     assert.ok(html.includes('icon-sprite'));
     // The sprite is inline markup, so it must not require any extra CSP source.
     assert.equal(html.includes('img-src'), false);
+});
+
+test('buildHtmlDocument marks the page with the colour of the active connection unless told which connection it belongs to', () => {
+    try {
+        assert.ok(buildHtmlDocument({ body: '' }).includes('<body>\n'));
+        setActiveConnectionColor({ color: 'Red' });
+        assert.ok(buildHtmlDocument({ body: '' }).includes('<body data-connection-color="red">'));
+        assert.ok(buildHtmlDocument({ body: '', connection: { color: 'blue' } }).includes('<body data-connection-color="blue">'));
+        assert.ok(buildHtmlDocument({ body: '', connection: null }).includes('<body>\n'));
+        assert.ok(buildHtmlDocument({ body: '', connection: { color: '"><script>' } }).includes('<body>\n'));
+    } finally {
+        setActiveConnectionColor(null);
+    }
+});
+
+test('a page with a script repaints itself when the host reports another connection colour', () => {
+    const html = buildHtmlDocument({ body: '', script: 'void 0;' });
+    const script = html.match(/<script nonce="\w+">([\s\S]*?)<\/script>/)![1];
+    const listeners: ((event: { data: unknown }) => void)[] = [];
+    const dataset: Record<string, string> = {};
+    new Function('window', 'document', script)(
+        { addEventListener: (_type: string, listener: (event: { data: unknown }) => void) => listeners.push(listener) },
+        { body: { dataset } }
+    );
+    const send = (data: unknown) => listeners.forEach((listener) => listener({ data }));
+    send({ type: CONNECTION_COLOR_MESSAGE, color: 'green' });
+    assert.equal(dataset.connectionColor, 'green');
+    send({ type: 'somethingElse', color: 'red' });
+    assert.equal(dataset.connectionColor, 'green');
+    send({ type: CONNECTION_COLOR_MESSAGE, color: '' });
+    assert.equal('connectionColor' in dataset, false);
+});
+
+test('a page following the active connection is recoloured on a switch and when shown again, until it is closed', () => {
+    const posted: unknown[] = [];
+    let showAgain = () => {};
+    let close = () => {};
+    const view = {
+        webview: { postMessage: (message: unknown) => { posted.push(message); return Promise.resolve(true); } },
+        visible: false,
+        onDidChangeVisibility: (listener: () => void) => { showAgain = listener; return { dispose() {} }; },
+        onDidDispose: (listener: () => void) => { close = listener; return { dispose() {} }; }
+    };
+    try {
+        followActiveConnectionColor(view as any);
+        setActiveConnectionColor({ color: 'purple' });
+        assert.deepEqual(posted, [{ type: CONNECTION_COLOR_MESSAGE, color: 'purple' }]);
+        showAgain();
+        assert.equal(posted.length, 1, 'a hidden view is not sent anything');
+        view.visible = true;
+        showAgain();
+        assert.deepEqual(posted[1], { type: CONNECTION_COLOR_MESSAGE, color: 'purple' });
+        close();
+        setActiveConnectionColor(null);
+        assert.equal(posted.length, 2);
+    } finally {
+        setActiveConnectionColor(null);
+    }
 });

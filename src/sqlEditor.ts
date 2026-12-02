@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { ConnectionManager } from './connectionManager';
 import { QueryRunner } from './queryRunner';
 import { ModifyHistoryStore, isModifyingSql, splitSqlStatements } from './modifyHistoryStore';
-import { buildHtmlDocument, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
 import { icon } from './webviewAssets';
 import { getErrorMessage } from './logger';
 import { formatSql } from './plpgsqlFormatter';
@@ -41,6 +41,7 @@ export class SqlEditorManager {
         });
 
         this.panel.webview.html = this.getHtml(this.panel.webview);
+        followActiveConnectionColor(this.panel);
 
         this.panel.webview.onDidReceiveMessage(async (message) => {
             if (message.command === 'formatSQL') {

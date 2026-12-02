@@ -5,7 +5,7 @@ import * as path from 'path';
 import type { CommitMode, DbSessionRef, SessionNotice, TransactionState } from './dbSession';
 import { COMMIT_MODE_DESCRIPTIONS, COMMIT_MODE_LABELS, COMMIT_MODES, parseCommitMode } from './dbSession';
 import { getErrorMessage, Logger } from './logger';
-import { buildHtmlDocument, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
 import { icon } from './webviewAssets';
 
 /** The panel that shows what the server said besides results, one log per database session. */
@@ -886,6 +886,7 @@ export class SessionMessagesView implements vscode.WebviewViewProvider, SessionM
         this.sent = undefined;
         webviewView.webview.options = { enableScripts: true };
         webviewView.webview.html = this.getHtml(webviewView.webview);
+        followActiveConnectionColor(webviewView);
         webviewView.onDidDispose?.(() => {
             if (this.view === webviewView) this.view = undefined;
         });
@@ -1113,6 +1114,7 @@ body { padding: 0; display: flex; flex-direction: column; }
 .toolbar { justify-content: space-between; flex-wrap: nowrap; padding: var(--sp-1) var(--sp-2); border-bottom: 1px solid var(--c-border); }
 .session { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; }
 .session-label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+body[data-connection-color] .session-label { padding-left: var(--sp-2); }
 .count { font-size: var(--fs-xs); color: var(--c-muted); white-space: nowrap; }
 .list { flex: 1; position: relative; overflow-y: auto; padding: var(--sp-1) 0; font-family: var(--font-mono); font-size: var(--fs-sm); }
 .list-wrap { flex: 1; position: relative; min-height: 0; display: flex; flex-direction: column; }
@@ -1164,7 +1166,7 @@ body { padding: 0; display: flex; flex-direction: column; }
         const body = `
 <div class="toolbar">
     <div class="session">
-        <span class="session-label" id="label"></span><span class="count" id="count"></span>
+        <span class="session-label connection-mark" id="label"></span><span class="count" id="count"></span>
         <button class="btn btn-sm btn-ghost errors-btn" id="errorsBtn" hidden title="Go to the next error shown in the panel">${icon('error')}<span id="errorsText"></span></button>
     </div>
     <div class="toolbar-group">

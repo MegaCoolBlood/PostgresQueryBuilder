@@ -11,7 +11,8 @@ import { buildRelatedTableJoin, deriveQualifier, type RelatedJoinCondition } fro
 import { QualifierStore, onDidChangeTableAliases } from './tableStatementDrop';
 import { getErrorMessage, Logger } from './logger';
 import { getIconSprite, getSharedStyles } from './webviewAssets';
-import { getNonce } from './webviewUtils';
+import { connectionColorAttribute, getNonce } from './webviewUtils';
+import { parseConnectionColor } from './connectionColors';
 import { formatSqlChecked } from './plpgsqlFormatter';
 import { getFormatOptions, isFormatterEnabled } from './formatSettings';
 import type { ViewCapabilities, TableEditPlan } from './resultSource';
@@ -534,7 +535,8 @@ export class TableWebViewManager {
         const connSub = this.connectionManager.onConnectionChanged(() => {
             this.post(session, {
                 command: 'connectionChanged',
-                connectionName: this.getConnectionName()
+                connectionName: this.getConnectionName(),
+                connectionColor: parseConnectionColor(this.connectionManager.getActiveConnectionConfig()?.color) ?? ''
             });
         });
         panel.onDidDispose(() => connSub.dispose());
@@ -2153,6 +2155,8 @@ export class TableWebViewManager {
         // The policy and nonce go in before the placeholders are filled, so a
         // "<script>" inside the injected code can never pick up the nonce.
         html = applyDataViewerCsp(html, webview.cspSource || '', getNonce());
+        // Marked before the scripts go in, so no "<body>" inside them is matched.
+        html = html.replace('<body>', () => `<body${connectionColorAttribute(this.connectionManager.getActiveConnectionConfig())}>`);
 
         // Inject CSS and JS inline for simplicity. The replacement must be a
         // function: with a string replacement, `$'`/`$&` inside the script (e.g.

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as os from 'os';
-import { ConnectionManager } from './connectionManager';
+import { ConnectionManager, connectionThemeColor } from './connectionManager';
 import { TableExplorerProvider } from './tableExplorer';
 import { TableWebViewManager } from './tableWebView';
 import { SqlEditorManager } from './sqlEditor';
@@ -33,6 +33,7 @@ import {
     type SelectHistoryEntry
 } from './selectHistory';
 import { SessionMessageLog, SessionMessagesView, noticeMessage } from './sessionMessages';
+import { setActiveConnectionColor } from './webviewUtils';
 import { Logger, getErrorMessage, getErrorStack } from './logger';
 import { formatSqlChecked } from './plpgsqlFormatter';
 import { formatOptionsToRepoConfig } from './repoFormatConfig';
@@ -785,7 +786,12 @@ export function activate(context: vscode.ExtensionContext) {
         connectionManager.onConnectionChanged(() => {
             updateStatusBar();
             tableExplorer.refresh();
+            const activeConfig = connectionManager.getActiveConnectionConfig();
+            treeView.description = activeConfig?.name;
+            objectsTreeView.description = activeConfig?.name;
+            setActiveConnectionColor(activeConfig);
         });
+        setActiveConnectionColor(connectionManager.getActiveConnectionConfig());
 
         outputChannel.appendLine('[activate] done');
         traceActivation(context, 'activate: done');
@@ -801,10 +807,12 @@ export function activate(context: vscode.ExtensionContext) {
             const config = connectionManager.getActiveConnectionConfig();
             statusBarItem.text = `$(database) ${config?.name || 'PostgreSQL'}`;
             statusBarItem.tooltip = `Connected to ${config?.host}:${config?.port}/${config?.database}`;
+            statusBarItem.color = connectionThemeColor(config);
             statusBarItem.backgroundColor = undefined;
         } else {
             statusBarItem.text = '$(database) Disconnected';
             statusBarItem.tooltip = 'Click to select a PostgreSQL connection';
+            statusBarItem.color = undefined;
             statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
         }
     }

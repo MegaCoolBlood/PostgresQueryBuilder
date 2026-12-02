@@ -45,8 +45,39 @@
     --c-success: var(--vscode-charts-green, var(--vscode-gitDecoration-addedResourceForeground));
     --c-info: var(--vscode-charts-blue, var(--vscode-textLink-foreground));
     --c-code-bg: var(--vscode-textCodeBlock-background, var(--vscode-editorWidget-background));
+    /* The colour of the page's connection; transparent until body[data-connection-color] sets it. */
+    --c-connection: transparent;
 
     --font-mono: var(--vscode-editor-font-family, monospace);
+}
+
+/*
+ * Connection colour. The host marks <body> with data-connection-color; the
+ * theme's chart colour of that name then becomes --c-connection, drawn as a
+ * stripe along the top edge and beside every .connection-mark label.
+ */
+body[data-connection-color="red"] { --c-connection: var(--vscode-charts-red); }
+body[data-connection-color="orange"] { --c-connection: var(--vscode-charts-orange); }
+body[data-connection-color="yellow"] { --c-connection: var(--vscode-charts-yellow); }
+body[data-connection-color="green"] { --c-connection: var(--vscode-charts-green); }
+body[data-connection-color="blue"] { --c-connection: var(--vscode-charts-blue); }
+body[data-connection-color="purple"] { --c-connection: var(--vscode-charts-purple); }
+
+body[data-connection-color]::before {
+    content: '';
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: var(--c-connection);
+    z-index: var(--z-menu);
+    pointer-events: none;
+}
+
+/* A label naming the connection; it needs at least --sp-2 of left padding of its own. */
+body[data-connection-color] .connection-mark {
+    box-shadow: inset 3px 0 0 var(--c-connection);
 }
 
 * {
