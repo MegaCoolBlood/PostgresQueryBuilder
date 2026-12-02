@@ -89,7 +89,26 @@ under the category **PostgreSQL Query Booster**.
 | Application name | no | The `application_name` the server shows for this connection in `pg_stat_activity` and its logs; `PostgreSQL Query Booster` when empty |
 | Commit behaviour of new sessions | yes | *Auto-commit* (default), *Manual commit* or *Commit per run* — how the database sessions of this connection commit until you choose otherwise in the *PostgreSQL Messages* panel; see [Commit behaviour](#commit-behaviour) |
 | Check SQL files with plpgsql_check in this database | no | Offer this connection for [plpgsql_check](#plpgsql_check); only kept when the database has the extension |
+| Connection SQL | no | SQL run at the start of every database session of this connection, the psql console included — `SET ROLE`, `SET search_path`, `set_config(…)`; see below |
 | AI access (Copilot / MCP) | no | What AI assistants may do on this database, and whether they ask before writing; nothing is allowed by default, see [AI assistants (MCP)](#ai-assistants-mcp) |
+
+**Connection SQL.** What a database session of this connection should always
+start with goes into *Connection SQL*, as one or more statements:
+
+```sql
+SET ROLE app_admin;
+SET search_path TO payroll, public;
+SELECT set_config('payroll.client', '100', false);
+```
+
+It runs on every new connection the extension opens for it — the tables and
+objects views, every Data Viewer and SQL file session, an export — before the
+`search_path` of **Show / Edit search_path** is applied, and in the
+[psql console](#psql-console). A connection whose connection SQL fails is not
+used: the error names the connection and its SQL, and nothing runs without
+it. The SQL must not leave a transaction open; a `BEGIN` without `COMMIT` is
+rolled back and refused. A `SET ROLE` changes what the views can see, just as
+it would in psql.
 
 Connections saved before the SSL option existed keep their old behaviour,
 *Prefer SSL*: SSL is attempted first and falls back to an unencrypted
@@ -897,6 +916,11 @@ connection. Every psql command works there as usual: `\d`, `\dt`, `\x`,
   file, and the terminal is not restored after a window reload.
 - A `search_path` set with **Show / Edit search_path** applies to the console
   as well.
+- The *Connection SQL* of the connection runs first, through a temporary
+  startup file that then loads your own `psqlrc`; the file is deleted when
+  the console closes. If the connection SQL fails, leaves a transaction open
+  or the psql is older than 11, the console disconnects instead of letting
+  you work without it.
 - On Windows the console is switched to the Windows code page (`chcp`) before
   psql starts, so umlauts and quotation marks are displayed correctly.
 - `psql` is looked up on `PATH` and, on Windows, in
