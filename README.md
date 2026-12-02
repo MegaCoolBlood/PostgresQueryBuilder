@@ -815,6 +815,23 @@ The view keeps the newest 500 queries;
   far (`statement 3 of 12 · 1 min 05 s elapsed`). The run stops at
   the first statement that fails, names it with its line and puts the cursor
   at the error.
+
+  The log in the *PostgreSQL Messages* panel says what each statement did —
+  **Execute Selection** writes the same entries, one for all its statements
+  when it sends the selection as one query (`DO, UPDATE 3 rows`):
+
+  ```text
+  [09:05:07] payroll.sql — RUN: Finished executing query at line 12 after 12 ms: UPDATE 42 rows
+  [09:05:07] payroll.sql — RUN: Finished executing query at line 15 after 3 ms: DELETE 0 rows — no row matched
+  [09:05:08] payroll.sql — RUN: Execute File ran all 6 statements in 1.2 s: INSERT 10 rows, UPDATE 42 rows, DELETE 0 rows; committed.
+  ```
+
+  An `UPDATE`, `DELETE` or `MERGE` that matched no row is marked as a
+  warning, since a wrong `WHERE` is the usual reason. The closing line of a
+  run that goes statement by statement adds up
+  the rows of every `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `COPY`, says
+  where a run stopped or was cancelled, and how its transaction ended —
+  committed, rolled back or left open.
 - **Export instead of showing.** A comment line `-- @export …` above a query
   sends its result to a file when the query runs through *Execute File* or
   *Execute Selection*, instead of opening it in the Data Viewer:
