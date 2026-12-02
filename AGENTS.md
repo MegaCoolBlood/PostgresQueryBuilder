@@ -29,9 +29,25 @@ as a CLI and a language server.
 - Values reach the database as parameters (`$1`), never by string interpolation.
 - Do not relax or delete a guard test to make a change pass.
 
+## Git workflow
+
+- `main` holds releases only; `dev` is the integration branch. Never commit
+  directly on either — only merge commits land there.
+- Every change gets its own branch off `dev`: `feature/<topic>`, `fix/<topic>`,
+  `docs/<topic>`, …, `release/<x.y.z>`. One branch at a time: finish it, merge
+  it, then start the next one from the updated `dev`.
+- Commit each logical change separately as a
+  [Conventional Commit](.github/instructions/commit-message.instructions.md);
+  code and its tests together, README/docs in their own `docs(...)` commit.
+- `npm test` and `npm run lint` pass on the branch tip, then
+  `git merge --no-ff` into `dev` and delete the branch. A release branch is
+  merged into `dev`, then `dev` is merged `--no-ff` into `main`.
+- Push or tag only when asked. Details:
+  [git-workflow.instructions.md](.github/instructions/git-workflow.instructions.md).
+
 ## Detailed rules
 
 `.github/instructions/` holds the per-area rules (project structure, TypeScript,
-tests, webview UI, changelog); `.github/skills/` holds the deep dives on the
-formatter and on the Data Viewer webview. They load automatically when relevant
-— read them rather than guessing.
+tests, webview UI, changelog, commit messages, git workflow); `.github/skills/`
+holds the deep dives on the formatter and on the Data Viewer webview. They load
+automatically when relevant — read them rather than guessing.
