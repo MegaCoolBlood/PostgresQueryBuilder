@@ -594,8 +594,10 @@ into the query bar; typing in the query bar updates the builder. The query
 runs only when you press **Run** (`Ctrl+Enter`), and as long as the query bar
 differs from the query that produced the rows, the Data Viewer says *The data
 shows the previous query — press Run to refresh*. Placeholders — `:name`,
-`:'name'`, `:"name"`, `$1` — and PL/pgSQL variables stay in the query bar;
-**Run** asks for their values with the form of **View Data**.
+`:'name'`, `:"name"`, `$1` — stay in the query bar; **Run** asks for their
+values with the form of **View Data**. Nothing else is taken for a variable in
+the Data Viewer — whether the query was typed there or opened from a bookmark,
+the Select History or a script: `CURRENT_DATE` or a PL/pgSQL name is plain SQL.
 
 **New Query Builder** opens an empty Data Viewer on the builder tab, **Open in
 Query Builder** on tables of the *Tables* view starts with them joined, and
