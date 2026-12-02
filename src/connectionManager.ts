@@ -12,6 +12,7 @@ import { COMMIT_MODE_LABELS, COMMIT_MODES, parseCommitMode } from './dbSession';
 import { buildHtmlDocument } from './webviewUtils';
 import { icon } from './webviewAssets';
 import { AI_ACCESS_HEADING, AI_CAPABILITIES, AI_CAPABILITY_HINTS, AI_CAPABILITY_LABELS, CONFIRM_WRITES_LABEL } from './mcpPermissions';
+import { CONNECTION_COLORS, CONNECTION_COLOR_LABELS, ConnectionColor, connectionThemeColorId, parseConnectionColor } from './connectionColors';
 
 const dnsLookup = promisify(dns.lookup);
 
@@ -88,6 +89,56 @@ export interface ConnectionConfig {
     plpgsqlCheck?: boolean;
     /** What AI assistants may do through the MCP server; missing means nothing (see `mcpPermissions`). */
     ai?: AiAccess;
+    /** SQL run at the start of every database session of this connection (`SET ROLE …`, `SET search_path …`). */
+    connectionSql?: string;
+    /** The colour the extension marks this connection with; missing means none. */
+    color?: ConnectionColor;
+}
+
+/** The connection SQL of a connection, trimmed; undefined when there is none. */
+export function connectionSqlOf(config: Pick<ConnectionConfig, 'connectionSql'> | null | undefined): string | undefined {
+    const sql = typeof config?.connectionSql === 'string' ? config.connectionSql.trim() : '';
+    return sql === '' ? undefined : sql;
+}
+
+/**
+ * The theme colour native UI (status bar, tree, terminal) draws a connection
+ * with, or undefined when it has none. A hand-edited setting that names no
+ * offered colour counts as none.
+ */
+export function connectionThemeColor(config: { color?: unknown } | null | undefined): vscode.ThemeColor | undefined {
+    const color = parseConnectionColor(config?.color);
+    return color ? new vscode.ThemeColor(connectionThemeColorId(color)) : undefined;
+}
+
+/** The part of a client the connection SQL needs. */
+export type ConnectionSqlClient = Pick<SessionClient, 'getTransactionStatus'> & {
+    query(text: string, values?: unknown[]): Promise<unknown>;
+};
+
+/**
+ * Run the connection SQL of `config` on a freshly opened client, as one
+ * simple query so it may hold several statements. It must leave the session
+ * outside a transaction: a `BEGIN` without `COMMIT` would make every later
+ * statement of the session part of it, so such a transaction is rolled back
+ * and the client refused. Failures name the connection.
+ */
+export async function runConnectionSql(
+    client: ConnectionSqlClient,
+    config: Pick<ConnectionConfig, 'name' | 'connectionSql'>
+): Promise<void> {
+    const sql = connectionSqlOf(config);
+    if (sql === undefined) return;
+    try {
+        await client.query(sql);
+    } catch (err: unknown) {
+        throw new Error(`The connection SQL of "${config.name}" failed: ${getErrorMessage(err)}`);
+    }
+    const status = client.getTransactionStatus?.() ?? 'I';
+    if (status !== 'I') {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw new Error(`The connection SQL of "${config.name}" left a transaction open; end it with COMMIT.`);
+    }
 }
 
 /**
@@ -155,6 +206,8 @@ export interface ConnectionFormMessage {
     plpgsqlCheck?: boolean;
     /** The AI access checkboxes, keyed like {@link AiAccess}. */
     ai?: Record<string, unknown>;
+    connectionSql?: string;
+    color?: string;
 }
 
 /** The connection the connection form describes; optional fields left empty are not stored. */
@@ -190,6 +243,14 @@ export function connectionConfigFromForm(msg: ConnectionFormMessage): Connection
     const ai = aiAccessFromForm(msg.ai);
     if (ai) {
         config.ai = ai;
+    }
+    const connectionSql = connectionSqlOf(msg);
+    if (connectionSql !== undefined) {
+        config.connectionSql = connectionSql;
+    }
+    const color = parseConnectionColor(msg.color);
+    if (color) {
+        config.color = color;
     }
     return config;
 }
@@ -394,6 +455,7 @@ export class ConnectionManager {
             throw new Error('Not connected to a database');
         }
         const override = this.searchPathOverride;
+        const connection = this.activeConfig;
         const client = this.sessionClientFactory(sessionClientConfig(this.currentPoolConfig));
         // An unhandled 'error' event would take the extension host down; the
         // session attaches its own listener once the client is handed over.
@@ -401,6 +463,9 @@ export class ConnectionManager {
         client.on('error', onEarlyError);
         try {
             await client.connect();
+            if (connection) {
+                await runConnectionSql(client, connection);
+            }
             if (override) {
                 await client.query("SELECT set_config('search_path', $1, false)", [override]);
             }
@@ -459,29 +524,41 @@ export class ConnectionManager {
     }
 
     /**
-     * Create a connection pool and, when a `search_path` override is active,
-     * register a handler that applies it to every new physical connection.
-     * `set_config('search_path', <value>, false)` is used with the value passed
-     * as a bound parameter so the comma-separated schema list is handled safely
-     * (no SQL injection, no manual quoting). Because queries are serialized per
-     * client, the override runs before any query issued on that client.
+     * Create a connection pool whose every new physical connection is prepared
+     * before it is used: first the connection SQL of `connection`, then a
+     * `search_path` override, so a schema chosen with *Set search path* wins.
+     * Both run in pg-pool's awaited `onConnect` hook. A failing connection SQL
+     * discards the connection and rejects the query that asked for it
+     * (fail-closed); a failing override is only logged, as before.
+     * `set_config('search_path', <value>, false)` gets the value as a bound
+     * parameter so the comma-separated schema list is handled safely.
      * Every pool also gets an `'error'` listener, so a connection that fails
      * while idle is logged and discarded instead of thrown as an uncaught exception.
      */
-    private createPool(poolConfig: PoolConfig, override: string | null = this.searchPathOverride): Pool {
-        const pool = this.poolFactory(poolConfig);
+    private createPool(
+        poolConfig: PoolConfig,
+        connection: ConnectionConfig | null = this.activeConfig,
+        override: string | null = this.searchPathOverride
+    ): Pool {
+        const connectionSql = connectionSqlOf(connection);
+        const prepare = connectionSql !== undefined || override
+            ? async (client: ConnectionSqlClient): Promise<void> => {
+                if (connection && connectionSql !== undefined) {
+                    await runConnectionSql(client, connection);
+                }
+                if (override) {
+                    await client.query("SELECT set_config('search_path', $1, false)", [override])
+                        .catch((err: unknown) => Logger.error('searchPath', err));
+                }
+            }
+            : undefined;
+        const pool = this.poolFactory(prepare ? { ...poolConfig, onConnect: prepare } : poolConfig);
         // An idle connection that breaks (server restart, dropped VPN, sleeping
         // laptop) is reported on the pool after the pool has discarded it.
         // Without a listener Node throws that 'error' event as an uncaught exception.
         pool.on('error', (err: Error) => {
             Logger.log('connection', `An idle connection to the server failed and was discarded; the next query opens a new one. ${getErrorMessage(err)}`);
         });
-        if (override) {
-            pool.on('connect', (client) => {
-                client.query("SELECT set_config('search_path', $1, false)", [override])
-                    .catch((err: unknown) => Logger.error('searchPath', err));
-            });
-        }
         return pool;
     }
 
@@ -579,7 +656,7 @@ export class ConnectionManager {
             { enableScripts: true, retainContextWhenHidden: true }
         );
 
-        panel.webview.html = this.getConnectionFormHtml(panel.webview);
+        panel.webview.html = this.getConnectionFormHtml(panel.webview, existingConfig ?? null);
 
         const prefill = existingConfig
             ? {
@@ -591,6 +668,8 @@ export class ConnectionManager {
                 applicationName: customApplicationName(existingConfig) ?? '',
                 commitMode: parseCommitMode(existingConfig.commitMode),
                 plpgsqlCheck: existingConfig.plpgsqlCheck === true,
+                connectionSql: existingConfig.connectionSql ?? '',
+                color: parseConnectionColor(existingConfig.color) ?? '',
                 title: `Edit: ${existingConfig.name}`
             }
             : {
@@ -598,6 +677,8 @@ export class ConnectionManager {
                 user: 'postgres', schemas: '', sslMode: 'verify-full' as SslMode, caFile: '', applicationName: '',
                 commitMode: 'auto' as CommitMode,
                 plpgsqlCheck: false,
+                connectionSql: '',
+                color: '',
                 title: 'New Connection'
             };
 
@@ -659,13 +740,13 @@ export class ConnectionManager {
         });
     }
 
-    private getConnectionFormHtml(webview: vscode.Webview): string {
+    private getConnectionFormHtml(webview: vscode.Webview, edited: ConnectionConfig | null): string {
         const styles = `
         body { padding: var(--sp-5); }
         h2 { margin-top: 0; font-size: var(--fs-lg); }
         .form-group { margin-bottom: var(--sp-3); }
         label { display: block; margin-bottom: var(--sp-1); font-weight: 500; }
-        input, select { width: 100%; max-width: 400px; }
+        input, select, textarea { width: 100%; max-width: 400px; }
         label.checkbox { display: flex; align-items: center; gap: var(--sp-2); font-weight: normal; }
         label.checkbox input { width: auto; }
         .button-row { margin-top: var(--sp-5); display: flex; gap: var(--sp-2); }
@@ -731,6 +812,19 @@ export class ConnectionManager {
         <div class="form-group">
             <label class="checkbox"><input type="checkbox" id="plpgsqlCheck" /> Check SQL files with plpgsql_check in this database</label>
         </div>
+        <div class="form-group">
+            <label for="connectionSql">Connection SQL (optional)</label>
+            <textarea id="connectionSql" rows="4" spellcheck="false" placeholder="SET ROLE app_admin;&#10;SET search_path TO app, public;"></textarea>
+            <div class="hint">Runs at the start of every database session of this connection, including the psql console. If it fails, the session is refused.</div>
+        </div>
+        <div class="form-group">
+            <label for="color">Color</label>
+            <select id="color">
+                <option value="">None</option>
+                ${CONNECTION_COLORS.map((color) => `<option value="${color}">${CONNECTION_COLOR_LABELS[color]}</option>`).join('\n                ')}
+            </select>
+            <div class="hint">Marks the status bar, the views, the dialogs and the psql console while this connection is active.</div>
+        </div>
         <h3>${AI_ACCESS_HEADING}</h3>
         <p class="hint">What AI assistants such as GitHub Copilot may do with this connection through the extension's MCP server. Nothing is allowed until you tick it.</p>
         ${AI_CAPABILITIES.map((capability) => `<div class="form-group">
@@ -748,6 +842,14 @@ export class ConnectionManager {
         const script = `
         const vscode = acquireVsCodeApi();
 
+        // The page previews the colour picked for this connection.
+        function showColor() {
+            const color = document.getElementById('color').value;
+            if (color) document.body.dataset.connectionColor = color;
+            else delete document.body.dataset.connectionColor;
+        }
+        document.getElementById('color').addEventListener('change', showColor);
+
         window.addEventListener('message', event => {
             const msg = event.data;
             if (msg.type === 'prefill') {
@@ -762,6 +864,9 @@ export class ConnectionManager {
                 if (msg.applicationName) document.getElementById('applicationName').value = msg.applicationName;
                 if (msg.commitMode) document.getElementById('commitMode').value = msg.commitMode;
                 document.getElementById('plpgsqlCheck').checked = msg.plpgsqlCheck === true;
+                document.getElementById('connectionSql').value = msg.connectionSql || '';
+                document.getElementById('color').value = msg.color || '';
+                showColor();
                 const ai = msg.ai || {};
                 document.querySelectorAll('input[data-ai]').forEach(box => { box.checked = ai[box.dataset.ai] === true; });
                 document.getElementById('ai_confirmWrites').checked = ai.confirmWrites !== false;
@@ -787,6 +892,8 @@ export class ConnectionManager {
             const applicationName = document.getElementById('applicationName').value.trim();
             const commitMode = document.getElementById('commitMode').value;
             const plpgsqlCheck = document.getElementById('plpgsqlCheck').checked;
+            const connectionSql = document.getElementById('connectionSql').value;
+            const color = document.getElementById('color').value;
             const ai = { confirmWrites: document.getElementById('ai_confirmWrites').checked };
             document.querySelectorAll('input[data-ai]').forEach(box => { ai[box.dataset.ai] = box.checked; });
 
@@ -799,7 +906,7 @@ export class ConnectionManager {
 
             document.getElementById('error').style.display = 'none';
             vscode.postMessage({
-                type: 'connect', ai,
+                type: 'connect', ai, connectionSql, color,
                 name, host, port: parseInt(port, 10), database, user, password, schemas, sslMode, caFile, applicationName,
                 commitMode, plpgsqlCheck
             });
@@ -808,7 +915,7 @@ export class ConnectionManager {
         document.getElementById('cancelBtn').addEventListener('click', () => {
             vscode.postMessage({ type: 'cancel' });
         });`;
-        return buildHtmlDocument({ webview, title: 'PostgreSQL Connection', styles, body, script });
+        return buildHtmlDocument({ webview, title: 'PostgreSQL Connection', styles, body, script, connection: edited });
     }
 
     async selectConnection(): Promise<void> {
@@ -825,12 +932,19 @@ export class ConnectionManager {
             return;
         }
 
+        // The colour is named rather than shown: a quick pick drops the colour of a ThemeIcon
+        // (microsoft/vscode#185356).
         const items: vscode.QuickPickItem[] = [
-            ...savedConnections.map(c => ({
-                label: c.name,
-                description: `${c.host}:${c.port}/${c.database}`,
-                detail: `User: ${c.user}` + (c.schemas?.length ? ` | Schemas: ${c.schemas.join(', ')}` : '')
-            })),
+            ...savedConnections.map(c => {
+                const color = parseConnectionColor(c.color);
+                return {
+                    label: c.name,
+                    description: `${c.host}:${c.port}/${c.database}`,
+                    detail: `User: ${c.user}`
+                        + (c.schemas?.length ? ` | Schemas: ${c.schemas.join(', ')}` : '')
+                        + (color ? ` | Color: ${CONNECTION_COLOR_LABELS[color]}` : '')
+                };
+            }),
             { label: '$(add) New Connection', description: 'Create a new connection' },
             { label: '$(edit) Edit Connection', description: 'Edit an existing connection' },
             { label: '$(trash) Delete Connection', description: 'Remove a saved connection' }
@@ -893,7 +1007,7 @@ export class ConnectionManager {
 
         // A new connection starts with the server's default search_path.
         let activePoolConfig = poolConfig;
-        let pool = this.createPool(activePoolConfig, null);
+        let pool = this.createPool(activePoolConfig, config, null);
         try {
             await this.verifyPool(pool);
         } catch (err: unknown) {
@@ -904,7 +1018,7 @@ export class ConnectionManager {
             Logger.log('connection', 'The server does not support SSL, retrying without SSL');
             activePoolConfig = { ...poolConfig };
             delete activePoolConfig.ssl;
-            pool = this.createPool(activePoolConfig, null);
+            pool = this.createPool(activePoolConfig, config, null);
             try {
                 await this.verifyPool(pool);
             } catch (retryErr: unknown) {
@@ -987,6 +1101,7 @@ export class ConnectionManager {
             client.on('error', onEarlyError);
             try {
                 await client.connect();
+                await runConnectionSql(client, config);
             } catch (err: unknown) {
                 client.end().catch(() => undefined);
                 throw err;

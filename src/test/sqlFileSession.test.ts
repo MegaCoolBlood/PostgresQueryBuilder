@@ -19,12 +19,17 @@ import {
     statementToExecute,
     summarizeExecution,
     summarizeFileRun,
+    statementResult,
+    runSummaryText,
     tabShowsUri,
     resultValueText,
     statementErrorText,
     messageLogRefFor,
     elapsedText,
     ElapsedProgress,
+    runPlaceholderNames,
+    fillRunPlaceholders,
+    fileNameVariables,
     type QueryViewLoad
 } from '../sqlFileSession';
 import { MESSAGES_PANEL_NAME, formatSessionMessage } from '../sessionMessages';
@@ -164,6 +169,56 @@ test('summarizeExecution lists every statement of a script', () => {
 });
 
 // ===== summarizeFileRun =====
+
+test('statementResult says what a query did and warns when an UPDATE, DELETE or MERGE matched no row', () => {
+    assert.deepEqual(statementResult([{ command: 'UPDATE', rowCount: 42 }]), { text: 'UPDATE 42 rows' });
+    assert.deepEqual(statementResult([{ command: 'CREATE', rowCount: null }]), { text: 'CREATE' });
+    assert.deepEqual(statementResult([{ command: 'INSERT', rowCount: 0 }]), { text: 'INSERT 0 rows' }, 'no row to insert is no mismatch');
+    assert.deepEqual(statementResult([{ command: 'DELETE', rowCount: 0 }]), { text: 'DELETE 0 rows — no row matched', warning: true });
+    assert.deepEqual(statementResult([{ command: 'MERGE', rowCount: 0 }, { command: 'UPDATE', rowCount: 0 }, { command: 'DO', rowCount: null }]),
+        { text: 'MERGE 0 rows, UPDATE 0 rows, DO — 2 statements matched no row', warning: true });
+    assert.equal(statementResult([{ command: null, rowCount: null }]), undefined);
+});
+
+test('runSummaryText adds up the rows per command and says how the run and its transaction ended', () => {
+    const results = [
+        { command: 'SET', rowCount: null },
+        { command: 'INSERT', rowCount: 10 },
+        { command: 'UPDATE', rowCount: 40 },
+        { command: 'UPDATE', rowCount: 2 },
+        { command: 'DELETE', rowCount: 0 },
+        { command: 'SELECT', rowCount: 7 }
+    ];
+    assert.equal(runSummaryText({ command: 'Execute File', total: 6, ms: 1234, results, ending: 'committed' }),
+        'Execute File ran all 6 statements in 1.2 s: INSERT 10 rows, UPDATE 42 rows, DELETE 0 rows; committed.');
+    assert.equal(runSummaryText({ command: 'Execute Selection', total: 1, ms: 12, results: [] }), 'Execute Selection ran the statement in 12 ms.');
+    assert.equal(runSummaryText({ command: 'Execute File', total: 5, ms: 80, results: results.slice(0, 2), stop: { reason: 'failed', index: 2, line: 7 }, ending: 'rolled back' }),
+        'Execute File stopped at statement 3 of 5 (line 7) after 80 ms: INSERT 10 rows; rolled back.');
+    assert.equal(runSummaryText({ command: 'Execute File', total: 5, ms: 80, results: [], stop: { reason: 'cancelled', index: 2 }, ending: 'the transaction is left open' }),
+        'Execute File was cancelled after 80 ms, with 2 of 5 statements run; the transaction is left open.');
+});
+
+test('Execute File logs what every statement did and closes the run with the rows per command', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const counts: Record<string, { command: string; rowCount: number | null }> = {
+        [DO_BLOCK]: { command: 'DO', rowCount: null },
+        [UPDATE]: { command: 'UPDATE', rowCount: 42 },
+        [DELETE]: { command: 'DELETE', rowCount: 0 }
+    };
+    const { fileSessions, channel } = createFileSessions({ commitMode: 'manual', onQuery: (_client, sql) => counts[sql] });
+    t.after(() => fileSessions.dispose());
+
+    await fileSessions.executeFile(createEditor(SCRIPT, 0) as any);
+
+    assert.deepEqual(channel.statements.map((m) => m.result), [
+        { text: 'DO' },
+        { text: 'UPDATE 42 rows' },
+        { text: 'shown in the Data Viewer' },
+        { text: 'DELETE 0 rows — no row matched', warning: true }
+    ]);
+    const summary = channel.lines.at(-1)!;
+    assert.match(summary, /— RUN: Execute File ran all 4 statements in \d+ ms: UPDATE 42 rows, DELETE 0 rows; the transaction is left open\.$/);
+});
 
 test('summarizeFileRun tells how many statements ran and how many went to the Data Viewer', () => {
     assert.equal(summarizeFileRun('payroll.sql', 4, 1, 1234), 'Ran all 4 statements of payroll.sql in 1.2 s; 1 query opened in the Data Viewer.');
@@ -359,9 +414,9 @@ function createFileSessions(options: {
             this.lines.push(formatSessionMessage(message));
             this.keys.push(ref.key);
         },
-        finish(_ref: { key: string }, started: any, status: string, ms: number) {
+        finish(_ref: { key: string }, started: any, status: string, ms: number, result?: any) {
             const at = this.statements.indexOf(started);
-            if (at >= 0) this.statements[at] = { ...started, timer: { ...started.timer, status, ms } };
+            if (at >= 0) this.statements[at] = { ...started, timer: { ...started.timer, status, ms }, result };
         },
         /** The sessions an Execute command started in, in order. */
         runsStarted: [] as string[],
@@ -1185,6 +1240,141 @@ test('Execute Selection over several statements with an instruction runs them on
     assert.equal(exporter.written.length, 1);
 });
 
+// ===== :name placeholders of a run =====
+
+test('runPlaceholderNames asks each placeholder of a run once, then the {:name} only a file name holds', () => {
+    const names = runPlaceholderNames([
+        { sql: 'PREPARE p(int) AS SELECT * FROM t WHERE id = $1 AND day < :bis' },
+        { sql: "SELECT * FROM t WHERE day BETWEEN :'von' AND :BIS AND kind = :von" },
+        { sql: 'SELECT $1, CURRENT_DATE, x::date', instruction: { file: 'out {:Von} {:stand} {:stand} {date}.csv' } as any }
+    ]);
+    assert.deepEqual(names, [':bis', ":'von'", ':von', '$1', ':stand'],
+        'the $1 of PREPARE is its own; :\'von\' already names {:Von}; a keyword or cast is no placeholder');
+});
+
+test('fillRunPlaceholders leaves the $1 of PREPARE and the values of the file names lose their quotes', () => {
+    const answers = {
+        inputs: {
+            ':bis': { value: '2026-10-28', kind: 'date' as const },
+            '$1': { value: '7', kind: 'number' as const },
+            ":'Von'": { value: "'Q3/4'", kind: 'sql' as const }
+        },
+        thousandSeparator: ' '
+    };
+    assert.equal(fillRunPlaceholders('PREPARE p(int) AS SELECT * FROM t WHERE id = $1 AND day < :bis', answers),
+        "PREPARE p(int) AS SELECT * FROM t WHERE id = $1 AND day < DATE '2026-10-28'");
+    assert.equal(fillRunPlaceholders('SELECT $1, :bis', answers), "SELECT 7, DATE '2026-10-28'");
+    assert.deepEqual(fileNameVariables(answers), { ':bis': '2026-10-28', ':von': 'Q3/4' });
+});
+
+const BIS_ANSWERS = { inputs: { ':bis': { value: '2026-10-28', kind: 'date' as const } }, thousandSeparator: ' ' };
+
+/** Answers the form of a run with `answers` and records what it was asked. */
+function answerPlaceholders(fileSessions: SqlFileSessions, answers: any) {
+    const asked: Array<{ sql: string; names: readonly string[]; label: string }> = [];
+    fileSessions.setVariablePrompt(async (sql, names, label) => {
+        asked.push({ sql, names, label });
+        return answers;
+    });
+    return asked;
+}
+
+test('Execute File asks the placeholders of all its statements once and uses the values in the file name', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const exporter = fakeExporter();
+    const filledOrders = `${ORDERS} WHERE day < DATE '2026-10-28'`;
+    const { fileSessions, events } = exportingSessions(exporter, exportAnswers(filledOrders, ORDERS_RESULT));
+    t.after(() => fileSessions.dispose());
+    const asked = answerPlaceholders(fileSessions, BIS_ANSWERS);
+    const text = [
+        'UPDATE orders SET done = true WHERE day < :bis;',
+        '-- @export csv file="exports/orders {:bis} {:Bis}.csv"',
+        `${ORDERS} WHERE day < :bis;`
+    ].join('\n');
+    const { editor, dir } = savedFile(t, createEditor(text, 0));
+
+    await fileSessions.executeFile(editor as any);
+
+    assert.deepEqual(asked, [{
+        sql: `UPDATE orders SET done = true WHERE day < :bis;\n\n-- @export csv file="exports/orders {:bis} {:Bis}.csv"\n${ORDERS} WHERE day < :bis;`,
+        names: [':bis'],
+        label: 'Execute'
+    }]);
+    assert.equal(events[0], "run:UPDATE orders SET done = true WHERE day < DATE '2026-10-28'");
+    assert.ok(events.includes(`run:DECLARE pqb_export NO SCROLL CURSOR FOR\n${filledOrders}\n`), 'the export runs with the value');
+    assert.equal(exporter.written[0].options.filePath, path.join(dir, 'exports', 'orders 2026-10-28 2026-10-28.csv'));
+});
+
+test('a {:name} that only the file name holds is asked as well, and made fit for a file name', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const exporter = fakeExporter();
+    const { fileSessions } = exportingSessions(exporter);
+    t.after(() => fileSessions.dispose());
+    const asked = answerPlaceholders(fileSessions, { inputs: { ':stand': { value: 'Q3/4: final', kind: 'string' } }, thousandSeparator: ' ' });
+    const text = `-- @export csv file="Auswertung {:stand}.csv"\n${ORDERS};`;
+    const { editor, dir } = savedFile(t, selecting(text, ORDERS));
+
+    await fileSessions.execute(editor as any);
+
+    assert.deepEqual(asked.map((a) => a.names), [[':stand']]);
+    assert.equal(exporter.written[0].options.filePath, path.join(dir, 'Auswertung Q3_4_ final.csv'));
+});
+
+test('Cancel in the form of the placeholders runs nothing', async (t) => {
+    const { fileSessions, clients, channel } = createFileSessions();
+    t.after(() => fileSessions.dispose());
+    const asked = answerPlaceholders(fileSessions, undefined);
+    const text = 'UPDATE orders SET done = true WHERE day < :bis;\nDELETE FROM tmp WHERE day < :bis;';
+
+    await fileSessions.executeFile(createEditor(text, 0) as any);
+    await fileSessions.execute(selecting(text, text) as any);
+
+    assert.equal(asked.length, 2);
+    assert.equal(clients.length, 0);
+    assert.deepEqual(channel.runsStarted, [], 'no run started in the log');
+});
+
+test('a selection of several statements runs as one batch with the same value in each', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const { fileSessions, clients } = createFileSessions();
+    t.after(() => fileSessions.dispose());
+    answerPlaceholders(fileSessions, BIS_ANSWERS);
+    const text = 'SELECT 0;\nUPDATE orders SET done = true WHERE day < :bis;\nDELETE FROM tmp WHERE day < :bis;';
+
+    await fileSessions.execute(selecting(text, text.slice(text.indexOf('UPDATE'))) as any);
+
+    assert.deepEqual(clients[0].queries,
+        ["UPDATE orders SET done = true WHERE day < DATE '2026-10-28';\nDELETE FROM tmp WHERE day < DATE '2026-10-28';"]);
+});
+
+test('a failed statement with values filled in puts the cursor on its start, not on the error position', async (t) => {
+    recordWindowCalls(t, 'showErrorMessage');
+    const { fileSessions } = createFileSessions({
+        onQuery: () => { throw Object.assign(new Error('syntax error'), { position: '40' }); }
+    });
+    t.after(() => fileSessions.dispose());
+    answerPlaceholders(fileSessions, BIS_ANSWERS);
+    const text = 'SELECT 0;\nUPDATE orders SET done = true WHERE day < :bis;';
+    const editor = selecting(text, text.slice(text.indexOf('UPDATE')));
+
+    await fileSessions.execute(editor as any);
+
+    assert.equal((editor.selection as any).active.offset, text.indexOf('UPDATE'), 'position 40 is one in the filled-in text');
+    assert.equal(editor.revealed.length, 1);
+});
+
+test('a single SELECT shown in the Data Viewer is not asked for by the run: the Data Viewer asks', async (t) => {
+    const { fileSessions, opened } = createFileSessions();
+    t.after(() => fileSessions.dispose());
+    const asked = answerPlaceholders(fileSessions, BIS_ANSWERS);
+    const select = `${ORDERS} WHERE day < :bis`;
+
+    await fileSessions.execute(selecting(`${select};`, select) as any);
+
+    assert.equal(asked.length, 0);
+    assert.equal(opened[0].sql, select);
+});
+
 test('the notification of Execute File tells how far an export has come', async (t) => {
     recordWindowCalls(t, 'showInformationMessage');
     const reports: string[] = [];
@@ -1498,14 +1688,19 @@ test('the entry of an export ends once its file is written', async (t) => {
     ]);
 });
 
-test('a selection run as one batch adds no statement entries', async (t) => {
+test('a selection run as one batch logs one statement entry with what it did, and leaves the panel as it is', async (t) => {
     recordWindowCalls(t, 'showInformationMessage');
-    const { fileSessions, channel } = createFileSessions();
+    const { fileSessions, channel } = createFileSessions({
+        onQuery: () => [{ command: 'DO', rowCount: null }, { command: 'UPDATE', rowCount: 0 }]
+    });
     t.after(() => fileSessions.dispose());
+    const selected = `${DO_BLOCK};\n\n${SET_CONFIG};`;
 
-    await fileSessions.execute(selecting(FILE, DO_BLOCK) as any);
+    await fileSessions.execute(selecting(FILE, selected) as any);
 
-    assert.deepEqual(channel.statements, []);
+    assert.deepEqual(channel.statements.map((m) => [m.link.text, m.timer.status, m.result]), [
+        [`line ${FILE.slice(0, FILE.indexOf(selected)).split('\n').length}`, 'done', { text: 'DO, UPDATE 0 rows — one statement matched no row', warning: true }]
+    ]);
     assert.deepEqual(channel.revealed, [], 'without messages the panel stays as it is');
 });
 
@@ -1601,7 +1796,8 @@ test('commit per run commits Execute File once every statement has run, and says
 
     assert.deepEqual(events, ['run:BEGIN', `run:${DO_BLOCK}`, `run:${UPDATE}`, `view:${SELECT}`, `run:${DELETE}`, 'run:COMMIT']);
     assert.equal(manager.get(`file:${URI}`)?.transactionState, 'idle');
-    assert.match(channel.lines.at(-1)!, /— RUN: Committed the transaction of the run$/);
+    assert.match(channel.lines.at(-2)!, /— RUN: Committed the transaction of the run$/);
+    assert.match(channel.lines.at(-1)!, /— RUN: Execute File ran all 4 statements in \d+ ms; committed\.$/);
     assert.match(String(infos[0][0]), /^Ran all 4 statements of payroll\.sql/);
 });
 
@@ -1619,7 +1815,8 @@ test('commit per run rolls Execute File back when a statement fails, and the err
     await fileSessions.executeFile(createEditor(SCRIPT, 0) as any);
 
     assert.equal(events.at(-1), 'run:ROLLBACK');
-    assert.match(channel.lines.at(-1)!, /— RUN: Rolled back the transaction of the run$/);
+    assert.match(channel.lines.at(-2)!, /— RUN: Rolled back the transaction of the run$/);
+    assert.match(channel.lines.at(-1)!, /— RUN: Execute File stopped at statement 4 of 4 \(line 16\) after \d+ ms; rolled back\.$/);
     assert.equal(errors[0][0],
         'Execute File stopped at statement 4 of 4 (line 16); the 3 statements before it were rolled back: permission denied for table tmp');
 });
@@ -1646,4 +1843,95 @@ test('a single SELECT of a selection opens the Data Viewer without a transaction
     await fileSessions.execute(selecting(FILE, SELECT) as any);
 
     assert.deepEqual(events, [`view:${SELECT}`]);
+});
+
+const INDEX_STATEMENTS = [
+    'SET ROLE TO admin',
+    'CREATE INDEX CONCURRENTLY indexname ON pks_ate_payroll.lohn (col1, col2)',
+    'CREATE INDEX CONCURRENTLY indexname2 ON pks_ate_payroll.tmp (col1, col2)',
+    'DROP INDEX CONCURRENTLY idx_146d0001',
+    'DROP INDEX CONCURRENTLY idx_299b0001'
+];
+const INDEX_SCRIPT = INDEX_STATEMENTS.map((sql) => `${sql};\n`).join('');
+
+test('a selection with CREATE INDEX CONCURRENTLY runs statement by statement, as no transaction block may hold it', async (t) => {
+    const infos = recordWindowCalls(t, 'showInformationMessage');
+    const warnings = recordWindowCalls(t, 'showWarningMessage');
+    const { fileSessions, events } = createFileSessions({ commitMode: 'auto' });
+    t.after(() => fileSessions.dispose());
+
+    await fileSessions.execute(selecting(INDEX_SCRIPT, INDEX_SCRIPT) as any);
+
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(events, INDEX_STATEMENTS.map((sql) => `run:${sql}`));
+    assert.match(String(infos[0][0]), /^Ran all 5 statements of the selection in payroll\.sql in /);
+});
+
+test('commit per statement runs a selection statement by statement and never sends BEGIN', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const { fileSessions, events, manager } = createFileSessions({ commitMode: 'statement' });
+    t.after(() => fileSessions.dispose());
+    const selected = `${UPDATE};\n${DELETE};`;
+
+    await fileSessions.execute(selecting(`${selected}\n`, selected) as any);
+    await fileSessions.executeFile(createEditor(INDEX_SCRIPT, 0) as any);
+
+    assert.deepEqual(events, [`run:${UPDATE}`, `run:${DELETE}`, ...INDEX_STATEMENTS.map((sql) => `run:${sql}`)]);
+    assert.equal(manager.get(`file:${URI}`)?.transactionState, 'idle');
+});
+
+test('in manual commit, a script with CREATE INDEX CONCURRENTLY asks to run per statement, and the session keeps its mode', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const answers = ['Run per Statement', undefined];
+    const warnings = recordWindowCalls(t, 'showWarningMessage', () => Promise.resolve(answers.shift()));
+    const { fileSessions, events, channel, manager } = createFileSessions({ commitMode: 'manual' });
+    t.after(() => fileSessions.dispose());
+
+    await fileSessions.executeFile(createEditor(INDEX_SCRIPT, 0) as any);
+
+    assert.equal(warnings[0][0], 'Statement 2 (line 2), "CREATE INDEX CONCURRENTLY indexname ON pks_ate_payroll.lohn…", '
+        + 'cannot run inside a transaction block, but in "Manual commit" an earlier statement opens one, so Execute File would stop there.');
+    assert.equal(warnings[0][1].modal, true);
+    assert.match(warnings[0][1].detail, /the session stays in "Manual commit"\.$/);
+    assert.deepEqual(warnings[0].slice(2), ['Run per Statement']);
+    assert.deepEqual(events, INDEX_STATEMENTS.map((sql) => `run:${sql}`), 'no BEGIN');
+    assert.equal(manager.commitModeOf(`file:${URI}`), 'manual');
+
+    events.length = 0;
+    await fileSessions.execute(selecting(INDEX_SCRIPT, INDEX_SCRIPT) as any);
+    assert.equal(warnings.length, 2);
+    assert.deepEqual(events, [], 'Cancel runs nothing');
+    assert.equal(channel.runsStarted.length, 1);
+});
+
+test('an open transaction is committed or rolled back before a script that may not run in one', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const answers = ['Commit and Run per Statement', 'Roll Back and Run per Statement'];
+    const warnings = recordWindowCalls(t, 'showWarningMessage', () => Promise.resolve(answers.shift()));
+    const { fileSessions, events, channel, manager } = createFileSessions({
+        commitMode: 'auto',
+        onQuery: (_client, sql) => {
+            if (/fail/.test(sql)) throw new Error('boom');
+            return undefined;
+        }
+    });
+    t.after(() => fileSessions.dispose());
+    const session = fileSessions.acquire(createDocument(INDEX_SCRIPT) as any).session;
+
+    await session.query('BEGIN');
+    events.length = 0;
+    await fileSessions.executeFile(createEditor(INDEX_SCRIPT, 0) as any);
+    assert.match(String(warnings[0][0]), /has an open transaction, so Execute File would stop there\.$/);
+    assert.deepEqual(warnings[0].slice(2), ['Commit and Run per Statement', 'Roll Back and Run per Statement']);
+    assert.deepEqual(events, ['run:COMMIT', ...INDEX_STATEMENTS.map((sql) => `run:${sql}`)]);
+    assert.ok(channel.lines.some((line) => /— RUN: Committed the open transaction before the run$/.test(line)));
+
+    await session.query('BEGIN');
+    await assert.rejects(session.query('SELECT fail'), /boom/);
+    events.length = 0;
+    await fileSessions.executeFile(createEditor(INDEX_SCRIPT, 0) as any);
+    assert.match(String(warnings[1][0]), /has a failed transaction/);
+    assert.deepEqual(warnings[1].slice(2), ['Roll Back and Run per Statement'], 'a failed transaction cannot be committed');
+    assert.deepEqual(events, ['run:ROLLBACK', ...INDEX_STATEMENTS.map((sql) => `run:${sql}`)]);
+    assert.equal(manager.get(`file:${URI}`)?.transactionState, 'idle');
 });

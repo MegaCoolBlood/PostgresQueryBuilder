@@ -5,7 +5,7 @@ import * as path from 'path';
 import type { CommitMode, DbSessionRef, SessionNotice, TransactionState } from './dbSession';
 import { COMMIT_MODE_DESCRIPTIONS, COMMIT_MODE_LABELS, COMMIT_MODES, parseCommitMode } from './dbSession';
 import { getErrorMessage, Logger } from './logger';
-import { buildHtmlDocument, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
 import { icon } from './webviewAssets';
 
 /** The panel that shows what the server said besides results, one log per database session. */
@@ -88,8 +88,20 @@ export interface SessionMessage {
     id?: number;
     link?: MessageLink;
     timer?: MessageTimer;
+    /** What a finished statement did — `UPDATE 42 rows` — shown after its running time. */
+    result?: string;
+    /** The tone it is shown in instead of the one of its severity: a `RUN` entry that needs a look. */
+    tone?: MessageTone;
     /** Its place in the log, from 1 for the first message since the log began or was cleared. */
     number?: number;
+}
+
+/** What a statement did, for the line of the log that says it has ended. */
+export interface StatementResult {
+    /** `UPDATE 42 rows`, `CREATE`, `DO, UPDATE 3 rows`. */
+    text: string;
+    /** Worth a look although the statement succeeded: an UPDATE, DELETE or MERGE that matched no row. */
+    warning?: boolean;
 }
 
 /** The colour token a message is shown in. */
@@ -215,30 +227,35 @@ export function statementRunningMessage(started: SessionMessage): SessionMessage
 
 /**
  * The line the log gets once a statement has ended, below every message it
- * caused: `Finished executing query at line 12 after 3.2 s`, or `Failed …` /
- * `Cancelled …`.
+ * caused: `Finished executing query at line 12 after 3.2 s: UPDATE 42 rows`,
+ * or `Failed …` / `Cancelled …`.
  */
 export function statementEndedMessage(
     started: SessionMessage,
     status: Exclude<TimerStatus, 'running'>,
     ms: number,
-    now: Date = new Date()
+    now: Date = new Date(),
+    result?: StatementResult
 ): SessionMessage {
     return {
         ...started,
         time: clockTime(now),
         text: `${ENDED_VERB[status]} executing ${statementPlace(started)}`,
-        timer: { started: started.timer?.started ?? 0, status, ms }
+        timer: { started: started.timer?.started ?? 0, status, ms },
+        ...(result ? { result: result.text } : {}),
+        ...(result?.warning ? { tone: 'warning' as const } : {})
     };
 }
 
 /**
  * A log entry as plain text, e.g. for the clipboard: one line plus its
- * indented detail lines. The line of a statement says how long it has run.
+ * indented detail lines. The line of a statement says how long it has run
+ * and what it did.
  */
 export function formatSessionMessage(message: SessionMessage): string {
     const timer = message.timer ? ` ${timerText(message.timer, Date.now())}` : '';
-    const lines = [`[${message.time}] ${message.source} — ${message.severity}: ${message.text}${timer}`];
+    const result = message.result ? `: ${message.result}` : '';
+    const lines = [`[${message.time}] ${message.source} — ${message.severity}: ${message.text}${timer}${result}`];
     for (const detail of message.details) {
         lines.push(`    ${detail.replace(/\n/g, '\n    ')}`);
     }
@@ -258,6 +275,11 @@ export function messageTone(severity: string): MessageTone {
         default:
             return 'info';
     }
+}
+
+/** The tone an entry is shown in: its own, or the one of its severity. */
+export function entryTone(message: SessionMessage): MessageTone {
+    return message.tone ?? messageTone(message.severity);
 }
 
 /** The messages of one database session. */
@@ -448,17 +470,25 @@ export class SessionMessageLog {
 
     /**
      * End the statement `started` of the log of `ref`: its running line goes,
-     * and the log gets `Finished executing query at line 12 after 3.2 s` (or
+     * and the log gets `Finished executing query at line 12 after 3.2 s` —
+     * followed by what it did, `: UPDATE 42 rows`, when that is known — (or
      * `Failed …` / `Cancelled …`) below every message the statement caused.
      * Nothing happens once the log has ended or the statement has ended before.
      */
-    finish(ref: DbSessionRef, started: SessionMessage, status: Exclude<TimerStatus, 'running'>, ms: number, now: Date = new Date()): void {
+    finish(
+        ref: DbSessionRef,
+        started: SessionMessage,
+        status: Exclude<TimerStatus, 'running'>,
+        ms: number,
+        now: Date = new Date(),
+        result?: StatementResult
+    ): void {
         const log = this.logs.get(ref.key);
         if (!log || started.id === undefined) return;
         const at = log.running.findIndex((entry) => entry.id === started.id);
         if (at < 0) return;
         log.running.splice(at, 1);
-        this.append(ref, statementEndedMessage(started, status, ms, now));
+        this.append(ref, statementEndedMessage(started, status, ms, now, result));
     }
 
     get(key: string): SessionLog | undefined {
@@ -599,7 +629,7 @@ export function messagesFileName(label: string, now: Date = new Date()): string 
 export interface SessionMessageSink {
     append(ref: DbSessionRef, message: SessionMessage): void;
     /** Stop the timer of the entry `started` once its statement has ended; see {@link SessionMessageLog.finish}. */
-    finish(ref: DbSessionRef, started: SessionMessage, status: Exclude<TimerStatus, 'running'>, ms: number): void;
+    finish(ref: DbSessionRef, started: SessionMessage, status: Exclude<TimerStatus, 'running'>, ms: number, result?: StatementResult): void;
     /** Execute File or Execute Selection is about to run in the session of `ref`; its log is cleared first if the user asked for that. */
     runStarting(ref: DbSessionRef): void;
     /** Show the log of `ref` and bring the panel into view without taking the focus. */
@@ -644,7 +674,7 @@ export interface MessagesViewState {
 
 /** The running lines of a log as the panel gets them. */
 function runningLines(log: SessionLog | undefined): Array<SessionMessage & { tone: MessageTone }> {
-    return (log?.running ?? []).map((message) => ({ ...message, tone: messageTone(message.severity) }));
+    return (log?.running ?? []).map((message) => ({ ...message, tone: entryTone(message) }));
 }
 
 /** The errors of a log for the header of the panel; empty when there are none. */
@@ -663,7 +693,7 @@ export function messagesViewState(shown: DbSessionRef | undefined, log: SessionL
     const total = log?.total ?? 0;
     return {
         label: shown ? shown.label : null,
-        messages: messages.map((message) => ({ ...message, tone: messageTone(message.severity) })),
+        messages: messages.map((message) => ({ ...message, tone: entryTone(message) })),
         total,
         countText: shown ? messagesCountText(messages.length, total) : '',
         errorsText: shown ? errorsCountText(log?.errors ?? 0) : '',
@@ -721,7 +751,7 @@ export function messagesUpdate(
             update: {
                 type: 'append',
                 key: shown.key,
-                messages: log.messages.slice(log.messages.length - added).map((message) => ({ ...message, tone: messageTone(message.severity) })),
+                messages: log.messages.slice(log.messages.length - added).map((message) => ({ ...message, tone: entryTone(message) })),
                 total: log.total,
                 countText: messagesCountText(log.messages.length, log.total),
                 errorsText: errorsCountText(log.errors),
@@ -850,8 +880,8 @@ export class SessionMessagesView implements vscode.WebviewViewProvider, SessionM
         this.log.append(ref, message);
     }
 
-    finish(ref: DbSessionRef, started: SessionMessage, status: Exclude<TimerStatus, 'running'>, ms: number): void {
-        this.log.finish(ref, started, status, ms);
+    finish(ref: DbSessionRef, started: SessionMessage, status: Exclude<TimerStatus, 'running'>, ms: number, result?: StatementResult): void {
+        this.log.finish(ref, started, status, ms, undefined, result);
     }
 
     runStarting(ref: DbSessionRef): void {
@@ -886,6 +916,7 @@ export class SessionMessagesView implements vscode.WebviewViewProvider, SessionM
         this.sent = undefined;
         webviewView.webview.options = { enableScripts: true };
         webviewView.webview.html = this.getHtml(webviewView.webview);
+        followActiveConnectionColor(webviewView);
         webviewView.onDidDispose?.(() => {
             if (this.view === webviewView) this.view = undefined;
         });
@@ -1113,6 +1144,7 @@ body { padding: 0; display: flex; flex-direction: column; }
 .toolbar { justify-content: space-between; flex-wrap: nowrap; padding: var(--sp-1) var(--sp-2); border-bottom: 1px solid var(--c-border); }
 .session { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; }
 .session-label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+body[data-connection-color] .session-label { padding-left: var(--sp-2); }
 .count { font-size: var(--fs-xs); color: var(--c-muted); white-space: nowrap; }
 .list { flex: 1; position: relative; overflow-y: auto; padding: var(--sp-1) 0; font-family: var(--font-mono); font-size: var(--fs-sm); }
 .list-wrap { flex: 1; position: relative; min-height: 0; display: flex; flex-direction: column; }
@@ -1164,7 +1196,7 @@ body { padding: 0; display: flex; flex-direction: column; }
         const body = `
 <div class="toolbar">
     <div class="session">
-        <span class="session-label" id="label"></span><span class="count" id="count"></span>
+        <span class="session-label connection-mark" id="label"></span><span class="count" id="count"></span>
         <button class="btn btn-sm btn-ghost errors-btn" id="errorsBtn" hidden title="Go to the next error shown in the panel">${icon('error')}<span id="errorsText"></span></button>
     </div>
     <div class="toolbar-group">
@@ -1303,7 +1335,8 @@ function messageHtml(m) {
         + '<span class="msg-time">[' + escapeHtml(m.time) + ']</span> '
         + (m.source && m.source !== shownLabel ? '<span class="msg-source">' + escapeHtml(m.source) + ' — </span>' : '')
         + '<span class="msg-sev">' + (TONE_ICONS[m.tone] || '') + escapeHtml(m.severity) + ':</span> '
-        + '<span class="msg-text">' + textHtml(m) + '</span>' + timerHtml(m);
+        + '<span class="msg-text">' + textHtml(m) + '</span>' + timerHtml(m)
+        + (m.result ? '<span class="msg-result">: ' + escapeHtml(m.result) + '</span>' : '');
     for (const d of m.details || []) {
         html += '<div class="msg-detail' + (d.indexOf('CONTEXT:') === 0 ? ' msg-context' : '') + '">' + escapeHtml(d) + '</div>';
     }

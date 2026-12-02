@@ -1,4 +1,4 @@
-import { vscodeStub } from './helpers/vscodeMock';
+import { vscodeStub, fireDidCloseTerminal } from './helpers/vscodeMock';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -7,13 +7,19 @@ import {
     PSQL_APPLICATION_NAME,
     PsqlConsole,
     PsqlHost,
+    buildPsqlConnectionSqlFile,
     buildPsqlEnvironment,
     buildPsqlLaunch,
+    buildPsqlrc,
     escapePgOption,
     locatePsql,
     parseAnsiCodePage,
+    psqlCanReadPath,
+    psqlMetaArgument,
     psqlTerminalName,
-    sortVersionsDescending
+    removePsqlConsoleFiles,
+    sortVersionsDescending,
+    userPsqlrcPath
 } from '../psqlConsole';
 import { ConnectionConfig, ConnectionManager } from '../connectionManager';
 import { SearchViewProvider } from '../searchViewProvider';
@@ -28,20 +34,34 @@ const config: ConnectionConfig = {
     user: 'alice'
 };
 
-/** A fake file system: `files` exist, `dirs` maps a folder to its entries. */
+interface FakeHost extends PsqlHost {
+    written: Map<string, string>;
+    removed: string[];
+}
+
+/** A fake file system: `files` exist, `dirs` maps a folder to its entries; written temp files are recorded. */
 function fakeHost(
     platform: NodeJS.Platform,
     env: Record<string, string | undefined>,
     files: string[],
     dirs: Record<string, string[]> = {},
-    codePage: number | null = null
-): PsqlHost {
+    codePage: number | null = null,
+    tempDir = platform === 'win32' ? 'C:\\Temp\\pqb-psql-1' : '/tmp/pqb-psql-1'
+): FakeHost {
+    const written = new Map<string, string>();
+    const removed: string[] = [];
     return {
         platform,
         env,
         isFile: (p) => files.includes(p),
         listDirectory: (p) => dirs[p] ?? [],
-        ansiCodePage: () => codePage
+        ansiCodePage: () => codePage,
+        homeDir: () => (platform === 'win32' ? 'C:\\Users\\alice' : '/home/alice'),
+        makePrivateTempDir: () => tempDir,
+        writePrivateFile: (p, content) => { written.set(p, content); },
+        removeDirectory: (p) => { removed.push(p); },
+        written,
+        removed
     };
 }
 
@@ -106,6 +126,72 @@ test('escapePgOption escapes whitespace and backslashes for libpq', () => {
 
 test('psqlTerminalName names the connection in the terminal tab', () => {
     assert.equal(psqlTerminalName(config), 'psql: Prod DB');
+});
+
+// ===== connection SQL startup file =====
+
+test('psqlMetaArgument quotes a path for a psql meta-command', () => {
+    assert.equal(psqlMetaArgument("C:\\Users\\o'neil\\psqlrc.conf"), "'C:\\\\Users\\\\o''neil\\\\psqlrc.conf'");
+});
+
+test('buildPsqlConnectionSqlFile ends the SQL with the marker psql must reach', () => {
+    assert.equal(buildPsqlConnectionSqlFile('SET ROLE admin;'), 'SET ROLE admin;\n\\set pqb_connection_sql_done true\n');
+});
+
+test('buildPsqlrc runs the connection SQL quietly and disconnects unless every check passed', () => {
+    const rc = buildPsqlrc({ platform: 'linux' }).trimEnd().split('\n');
+    const at = (line: string, from = 0) => {
+        const i = rc.indexOf(line, from);
+        assert.ok(i >= 0, `missing line: ${line}`);
+        return i;
+    };
+    const run = at("\\ir 'connection.sql'");
+    assert.ok(at('\\set ON_ERROR_STOP off') < run, 'a failing statement must not end the startup file before the check');
+    assert.ok(at('\\o /dev/null') < run && run < at('\\o'), 'statement output of the connection SQL is discarded');
+    assert.ok(at('\\set pqb_failed true') < run, 'without psql 11 or a completed check the console counts as failed');
+    const check = rc.findIndex(l => l.startsWith('SELECT ') && l.endsWith('\\gset'));
+    assert.ok(check > run);
+    assert.match(rc[check], /:'LAST_ERROR_SQLSTATE' <> '00000'/);
+    assert.match(rc[check], /NOT :\{\?pqb_connection_sql_done\}/);
+    assert.match(rc[check], /now\(\) <> statement_timestamp\(\) AS pqb_open_transaction/);
+    const ok = at('\\else', at('\\elif :pqb_open_transaction', at('\\if :pqb_failed')));
+    const quit = at('\\q');
+    assert.ok(quit > ok && rc[quit + 1] === '\\endif', 'only a successful start leaves the file early');
+    assert.ok(at('\\set ON_ERROR_STOP :pqb_on_error_stop', ok) < quit, 'the user\'s ON_ERROR_STOP is restored');
+    assert.match(rc[rc.length - 1], /^\\connect '/, 'every other way through the file ends disconnected');
+    assert.ok(at('\\unset pqb_failed', quit) < rc.length - 1, 'the helper variables are removed on the failure path too');
+    assert.equal(rc.filter(l => l.startsWith('\\if')).length, rc.filter(l => l === '\\endif').length);
+});
+
+test('buildPsqlrc re-applies a search_path override after the connection SQL and then loads the user psqlrc', () => {
+    const rc = buildPsqlrc({ platform: 'win32', searchPath: " app, o'neil ", userRc: 'C:\\Users\\alice\\AppData\\Roaming\\postgresql\\psqlrc.conf' });
+    assert.ok(rc.includes('\\o NUL\n'));
+    const setPath = rc.indexOf("SELECT set_config('search_path', 'app, o''neil', false) AS pqb_search_path \\gset");
+    assert.ok(setPath > rc.indexOf("\\ir 'connection.sql'"));
+    assert.ok(setPath > rc.indexOf('\\elif :pqb_open_transaction'));
+    const userRc = rc.indexOf("\\ir 'C:\\\\Users\\\\alice\\\\AppData\\\\Roaming\\\\postgresql\\\\psqlrc.conf'");
+    assert.ok(userRc > rc.indexOf('\\set AUTOCOMMIT :pqb_autocommit'), 'the user psqlrc sees its own settings again');
+    assert.ok(userRc > setPath && userRc < rc.indexOf('\\q\n'), 'loaded only after a successful start');
+    assert.ok(!buildPsqlrc({ platform: 'linux', searchPath: '  ' }).includes('set_config'));
+    assert.equal(buildPsqlrc({ platform: 'linux' }).split('\n').filter(l => l.startsWith('\\ir ')).length, 1, 'no user psqlrc, nothing else to load');
+});
+
+test('userPsqlrcPath finds the psqlrc psql would load by itself', () => {
+    const win = fakeHost('win32', { APPDATA: 'C:\\Users\\alice\\AppData\\Roaming' }, ['C:\\Users\\alice\\AppData\\Roaming\\postgresql\\psqlrc.conf']);
+    assert.equal(userPsqlrcPath(win), 'C:\\Users\\alice\\AppData\\Roaming\\postgresql\\psqlrc.conf');
+    assert.equal(userPsqlrcPath(fakeHost('linux', {}, ['/home/alice/.psqlrc'])), '/home/alice/.psqlrc');
+    assert.equal(userPsqlrcPath(fakeHost('linux', { PSQLRC: '~/conf/psqlrc' }, ['/home/alice/conf/psqlrc', '/home/alice/.psqlrc'])), '/home/alice/conf/psqlrc');
+    assert.equal(userPsqlrcPath(fakeHost('linux', {}, [])), undefined);
+});
+
+test('psqlCanReadPath accepts only paths psql can open through the Windows code page', () => {
+    assert.equal(psqlCanReadPath('C:\\Users\\alice\\psqlrc', 'win32', 1252), true);
+    assert.equal(psqlCanReadPath('C:\\Users\\Jürgen\\psqlrc', 'win32', 1252), true);
+    assert.equal(psqlCanReadPath('C:\\Users\\Jürgen\\psqlrc', 'win32', null), false);
+    assert.equal(psqlCanReadPath('C:\\Users\\Łukasz\\psqlrc', 'win32', 1252), false);
+    assert.equal(psqlCanReadPath('C:\\Users\\Łukasz\\psqlrc', 'win32', 1250), true);
+    assert.equal(psqlCanReadPath('C:\\Users\\王\\psqlrc', 'win32', 65001), true);
+    assert.equal(psqlCanReadPath('/home/王/psqlrc', 'linux', null), true);
 });
 
 // ===== sortVersionsDescending =====
@@ -195,12 +281,13 @@ interface FakeConnection {
     connected: boolean;
     passwordLookups: string[];
     searchPath: string | null;
+    config?: ConnectionConfig;
 }
 
 function fakeConnectionManager(state: FakeConnection): ConnectionManager {
     return {
         ensureConnected: async () => state.connected,
-        getActiveConnectionConfig: () => (state.connected ? config : null),
+        getActiveConnectionConfig: () => (state.connected ? state.config ?? config : null),
         getStoredPassword: async (cfg: ConnectionConfig) => { state.passwordLookups.push(cfg.name); return 's3cret'; },
         getSearchPathOverride: () => state.searchPath
     } as unknown as ConnectionManager;
@@ -229,6 +316,9 @@ test('PsqlConsole opens psql in a transient terminal with the connection environ
         assert.equal(opts.shellArgs, undefined, 'nothing secret may go onto the command line');
         assert.deepEqual(state.passwordLookups, ['Prod DB']);
         assert.equal(shown, true);
+        assert.equal('PSQLRC' in opts.env, false, 'without a connection SQL psql loads the user psqlrc itself');
+        assert.equal(opts.color, undefined);
+        assert.deepEqual(psqlHost.written, new Map());
     } finally {
         vscodeStub.window.createTerminal = original;
     }
@@ -302,6 +392,87 @@ test('PsqlConsole explains a missing psql and offers to open the setting', async
         vscodeStub.window.showErrorMessage = originals.showErrorMessage;
         vscodeStub.commands.executeCommand = originals.executeCommand;
     }
+});
+
+/** Open a console with a stubbed terminal; returns the created terminal options and the shown errors. */
+async function openWithStubs(state: FakeConnection, host: PsqlHost) {
+    const created: any[] = [];
+    const errors: string[] = [];
+    const originals = { createTerminal: vscodeStub.window.createTerminal, showErrorMessage: vscodeStub.window.showErrorMessage };
+    vscodeStub.window.createTerminal = (options: any) => {
+        const terminal = { options, show() {}, dispose() {} };
+        created.push(terminal);
+        return terminal;
+    };
+    vscodeStub.window.showErrorMessage = (msg: string) => { errors.push(msg); return Promise.resolve(undefined); };
+    try {
+        const terminal = await new PsqlConsole(fakeConnectionManager(state), host).open();
+        return { terminal, created, errors };
+    } finally {
+        vscodeStub.window.createTerminal = originals.createTerminal;
+        vscodeStub.window.showErrorMessage = originals.showErrorMessage;
+    }
+}
+
+const withConnectionSql: ConnectionConfig = { ...config, connectionSql: '  SET ROLE admin;  ', color: 'red' };
+
+test('PsqlConsole applies the connection SQL through a private psqlrc that is removed when the console closes', async () => {
+    const host = fakeHost('linux', { PATH: '/usr/bin' }, ['/usr/bin/psql', '/home/alice/.psqlrc']);
+    const state: FakeConnection = { connected: true, passwordLookups: [], searchPath: 'app', config: withConnectionSql };
+    const { terminal, created } = await openWithStubs(state, host);
+    assert.equal(created.length, 1);
+    const opts = created[0].options;
+    assert.equal(opts.env.PSQLRC, '/tmp/pqb-psql-1/psqlrc');
+    assert.equal(opts.env.PGOPTIONS, '-c search_path=app', 'the session starts with the override as before');
+    assert.equal(host.written.get('/tmp/pqb-psql-1/connection.sql'), 'SET ROLE admin;\n\\set pqb_connection_sql_done true\n');
+    const rc = host.written.get('/tmp/pqb-psql-1/psqlrc')!;
+    assert.ok(rc.includes("SELECT set_config('search_path', 'app', false)"), 'the override still wins over the connection SQL');
+    assert.ok(rc.includes("\\ir '/home/alice/.psqlrc'"), 'the user psqlrc is still loaded');
+    assert.equal(opts.color.id, 'charts.red');
+    assert.equal(opts.iconPath.color.id, 'charts.red');
+
+    fireDidCloseTerminal({});
+    assert.deepEqual(host.removed, [], 'another terminal closing keeps the files');
+    fireDidCloseTerminal(terminal);
+    assert.deepEqual(host.removed, ['/tmp/pqb-psql-1']);
+    fireDidCloseTerminal(terminal);
+    removePsqlConsoleFiles();
+    assert.deepEqual(host.removed, ['/tmp/pqb-psql-1'], 'removed exactly once');
+});
+
+test('removePsqlConsoleFiles removes the startup files of consoles still open', async () => {
+    const host = fakeHost('linux', { PATH: '/usr/bin' }, ['/usr/bin/psql']);
+    const { terminal } = await openWithStubs({ connected: true, passwordLookups: [], searchPath: null, config: withConnectionSql }, host);
+    removePsqlConsoleFiles();
+    assert.deepEqual(host.removed, ['/tmp/pqb-psql-1']);
+    fireDidCloseTerminal(terminal);
+    assert.deepEqual(host.removed, ['/tmp/pqb-psql-1']);
+});
+
+test('PsqlConsole refuses to open when psql could not read the startup file, instead of skipping the connection SQL', async () => {
+    const exe = 'C:\\pg\\psql.exe';
+    const host = fakeHost('win32', { PATH: 'C:\\pg' }, [exe], {}, 1252, 'C:\\Users\\Łukasz\\Temp\\pqb-psql-1');
+    const { terminal, created, errors } = await openWithStubs({ connected: true, passwordLookups: [], searchPath: null, config: withConnectionSql }, host);
+    assert.equal(terminal, undefined);
+    assert.equal(created.length, 0);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /psql console was not opened/);
+    assert.match(errors[0], /TEMP/);
+    assert.deepEqual(host.removed, ['C:\\Users\\Łukasz\\Temp\\pqb-psql-1']);
+    assert.equal(host.written.size, 0);
+});
+
+test('PsqlConsole on Windows refers to a non-ASCII user psqlrc relative to the startup file', async () => {
+    const exe = 'C:\\pg\\psql.exe';
+    const userRc = 'C:\\Users\\Jürgen\\AppData\\Roaming\\postgresql\\psqlrc.conf';
+    const host = fakeHost('win32', { PATH: 'C:\\pg', APPDATA: 'C:\\Users\\Jürgen\\AppData\\Roaming' }, [exe, userRc], {}, 1252,
+        'C:\\Users\\Jürgen\\AppData\\Local\\Temp\\pqb-psql-1');
+    const { created } = await openWithStubs({ connected: true, passwordLookups: [], searchPath: null, config: withConnectionSql }, host);
+    assert.equal(created.length, 1);
+    const rc = host.written.get('C:\\Users\\Jürgen\\AppData\\Local\\Temp\\pqb-psql-1\\psqlrc')!;
+    assert.ok(rc.includes("\\ir '..\\\\..\\\\..\\\\Roaming\\\\postgresql\\\\psqlrc.conf'"), rc);
+    assert.ok(rc.includes('\\o NUL'));
+    removePsqlConsoleFiles();
 });
 
 // ===== ConnectionManager accessors =====

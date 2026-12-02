@@ -5699,10 +5699,13 @@ function insertPlaceholder(text, from, to, insertText) {
 
 /** The line under the file name: where the file would go, that it is asked for, or what is wrong. */
 function targetPreviewText(preview) {
-    if (!preview) return { tone: '', text: '', path: '' };
-    if (preview.error) return { tone: 'error', text: String(preview.error), path: '' };
-    if (preview.ask) return { tone: '', text: 'No file name: a save dialog asks for the file each time the SQL file runs.', path: '' };
-    return { tone: '', text: 'If the SQL file ran now, the file would be ', path: String(preview.path || '') };
+    if (!preview) return { tone: '', text: '', path: '', after: '' };
+    if (preview.error) return { tone: 'error', text: String(preview.error), path: '', after: '' };
+    if (preview.ask) return { tone: '', text: 'No file name: a save dialog asks for the file each time the SQL file runs.', path: '', after: '' };
+    const asks = Array.isArray(preview.asks) ? preview.asks.map(String) : [];
+    const after = asks.length === 0 ? '.'
+        : `, with ${asks.length === 1 ? asks[0] : `${asks.slice(0, -1).join(', ')} and ${asks[asks.length - 1]}`} filled in from the value${asks.length === 1 ? '' : 's'} asked when it runs.`;
+    return { tone: '', text: 'If the SQL file ran now, the file would be ', path: String(preview.path || ''), after };
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
@@ -7972,6 +7975,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 break;
             case 'connectionChanged':
                 currentConnection = msg.connectionName || '';
+                if (msg.connectionColor) document.body.dataset.connectionColor = msg.connectionColor;
+                else delete document.body.dataset.connectionColor;
                 updateConnectionDisplay();
                 break;
             case 'sessionInfo':
@@ -12027,7 +12032,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             pathEl.className = 'preview-path';
             pathEl.textContent = view.path;
             exportTargetPreview.appendChild(pathEl);
-            exportTargetPreview.appendChild(document.createTextNode('.'));
+            exportTargetPreview.appendChild(document.createTextNode(view.after));
         }
     }
 

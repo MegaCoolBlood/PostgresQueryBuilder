@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { ModifyHistoryStore } from './modifyHistoryStore';
-import { buildHtmlDocument, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
 import { icon } from './webviewAssets';
 
 export class ModifyHistoryViewProvider implements vscode.WebviewViewProvider {
@@ -20,6 +20,7 @@ export class ModifyHistoryViewProvider implements vscode.WebviewViewProvider {
         this._view = webviewView;
         webviewView.webview.options = { enableScripts: true };
         webviewView.webview.html = this._getHtml(webviewView.webview);
+        followActiveConnectionColor(webviewView);
 
         webviewView.webview.onDidReceiveMessage((message) => {
             if (message.type === 'ready') {

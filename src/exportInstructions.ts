@@ -279,6 +279,8 @@ export interface PlannedStatement {
     start: number;
     end: number;
     instruction?: ExportInstruction;
+    /** The SQL to run when it differs from the text between `start` and `end`: with the values of its placeholders filled in. */
+    sql?: string;
 }
 
 /**
@@ -327,6 +329,12 @@ export interface ExportPlaceholders {
     file: string;
     /** When the export runs; the clock placeholders such as `{YEAR}` are read from it. */
     now: Date;
+    /**
+     * The values asked for the `{:name}` placeholders, by their lower-case
+     * name with its colon (`:bis`). Without them a `{:name}` is checked but
+     * left as it is, as before the run, when nothing has been asked yet.
+     */
+    variables?: Readonly<Record<string, string>>;
 }
 
 export function exportPlaceholders(now: Date, documentFileName: string): ExportPlaceholders {
@@ -415,14 +423,56 @@ export function clockPlaceholderValue(name: ClockPlaceholder, now: Date, offset 
 }
 
 /**
+ * A value asked for a `{:name}` as it goes into a file name: every character
+ * a file name may not hold — `\ / : * ? " < > |` and control characters — is
+ * replaced by `_`, and so is a value of dots only, so no value can lead into
+ * another folder.
+ */
+export function fileNameValue(value: string): string {
+    const safe = value.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_');
+    return /^\.+$/.test(safe) ? safe.replace(/\./g, '_') : safe;
+}
+
+/** The `{:name}` placeholders of `file=`, as `:name`, each once, in order of first appearance. */
+export function fileVariableNames(file: string): string[] {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const match of file.matchAll(/\{:([A-Za-z_]\w*)\}/g)) {
+        const name = `:${match[1]}`;
+        if (seen.has(name.toLowerCase())) continue;
+        seen.add(name.toLowerCase());
+        names.push(name);
+    }
+    return names;
+}
+
+/**
  * `file=` with its placeholders filled in, or why it cannot be. A name is
  * matched in any case; a clock placeholder may add or subtract a number of
- * its own unit (`{YR-1}`) or of another one (`{YR-1 MON}`).
+ * its own unit (`{YR-1}`) or of another one (`{YR-1 MON}`). A `{:name}` takes
+ * the value asked for the placeholder `:name` of the run.
  */
 export function fillExportPlaceholders(file: string, values: ExportPlaceholders): { text: string } | { error: string } {
     let error = '';
-    const text = file.replace(/\{(\w+)([^{}]*)\}/g, (all, name: string, rest: string) => {
+    const text = file.replace(/\{(:?)(\w+)([^{}]*)\}/g, (all, colon: string, name: string, rest: string) => {
         if (error) return all;
+        if (colon) {
+            if (!/^[A-Za-z_]/.test(name)) {
+                error = `${all} is no placeholder; a value asked when the file runs is written {:name}, with a name that starts with a letter or _.`;
+                return all;
+            }
+            if (rest.trim() !== '') {
+                error = `${all}: only the clock placeholders such as {YEAR}, {MON} or {MDAY} take an offset.`;
+                return all;
+            }
+            if (!values.variables) return all;
+            const value = values.variables[`:${name.toLowerCase()}`];
+            if (value === undefined) {
+                error = `${all} has no value.`;
+                return all;
+            }
+            return fileNameValue(value);
+        }
         const offset = rest.trim() === '' ? null : /^\s*([+-])\s*(\d+)\s*([A-Za-z]+)?\s*$/.exec(rest);
         if (rest.trim() !== '' && !offset) {
             error = `${all} is no placeholder; an offset is + or - and a whole number, such as {YR-1}, and may name a unit, such as {YR-1 MON}.`;
@@ -443,7 +493,7 @@ export function fillExportPlaceholders(file: string, values: ExportPlaceholders)
         }
         const fixed = ({ date: values.date, time: values.time, file: values.file } as Record<string, string>)[name.toLowerCase()];
         if (fixed === undefined) {
-            error = `${all} is no placeholder; file= knows ${EXPORT_PLACEHOLDER_NAMES.map((n) => `{${n}}`).join(', ')}.`;
+            error = `${all} is no placeholder; file= knows ${EXPORT_PLACEHOLDER_NAMES.map((n) => `{${n}}`).join(', ')}, and {:name} for a value asked when the file runs.`;
             return all;
         }
         if (offset) {
@@ -566,7 +616,11 @@ export interface PlaceholderSuggestion {
 }
 
 /** Where the file of an instruction would go if it ran now, why it could not, or that it asks each time. */
-export type ExportTargetPreview = { path: string } | { error: string } | { ask: true };
+export type ExportTargetPreview = {
+    path: string;
+    /** The `{:name}` placeholders left in `path`, filled in with the values asked when the file runs. */
+    asks?: string[];
+} | { error: string } | { ask: true };
 
 /** What the export dialog asks while an instruction's file name is typed. */
 export interface ExportFileAssist {

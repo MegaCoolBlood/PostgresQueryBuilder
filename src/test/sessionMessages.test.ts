@@ -24,6 +24,7 @@ import {
     errorsCountText,
     noticeMessage,
     elapsedText,
+    entryTone,
     runTimeText,
     statementStartedMessage,
     timerText,
@@ -964,6 +965,24 @@ test('a failed or cancelled statement says so in its last line', () => {
     ]);
 });
 
+test('the last line of a statement says what it did, and an UPDATE that matched no row is a warning', () => {
+    const log = new SessionMessageLog();
+    const updated = statementStartedMessage('payroll.sql', STATEMENT, AT);
+    const unmatched = statementStartedMessage('payroll.sql', STATEMENT, AT);
+    log.append(FILE, updated);
+    log.append(FILE, unmatched);
+    log.finish(FILE, updated, 'done', 35, AT, { text: 'UPDATE 42 rows' });
+    log.finish(FILE, unmatched, 'done', 12, AT, { text: 'DELETE 0 rows — no row matched', warning: true });
+
+    const ended = log.get(FILE.key)!.messages.slice(-2);
+    assert.deepEqual(ended.map(formatSessionMessage), [
+        '[09:05:07] payroll.sql — RUN: Finished executing query at line 12 after 35 ms: UPDATE 42 rows',
+        '[09:05:07] payroll.sql — RUN: Finished executing query at line 12 after 12 ms: DELETE 0 rows — no row matched'
+    ]);
+    assert.deepEqual(ended.map(entryTone), ['info', 'warning']);
+    assert.equal(log.get(FILE.key)!.errors, 0, 'a warning is no error');
+});
+
 test('Clear keeps the line of a statement that is still running', () => {
     const log = new SessionMessageLog();
     const entry = statementStartedMessage('payroll.sql', STATEMENT, AT);
@@ -1011,6 +1030,11 @@ test('the panel gets the running line with every update and the end as a new mes
     assert.equal(last().type, 'append');
     assert.deepEqual(last().messages.map((m: any) => [m.text, m.timer.status]), [['Finished executing query at line 12', 'done']]);
     assert.deepEqual(last().running, []);
+
+    const unmatched = statementStartedMessage('payroll.sql', STATEMENT, AT);
+    view.append(FILE, unmatched);
+    view.finish(FILE, unmatched, 'done', 12, { text: 'UPDATE 0 rows — no row matched', warning: true });
+    assert.deepEqual(last().messages.map((m: any) => [m.result, m.tone]), [['UPDATE 0 rows — no row matched', 'warning']]);
 });
 
 test('a click on the line of an entry opens its file with the whole statement selected', async (t) => {
@@ -1151,6 +1175,14 @@ test('the panel marks how a statement ended and starts no timer for one that has
     assert.match(panel.list.entries[1], /^<div class="msg tone-info run-cancelled"/);
     assert.equal(panel.elements.running.hidden, true);
     assert.equal(panel.intervals.size, 0);
+});
+
+test('the panel shows what a statement did after its time, escaped', () => {
+    const panel = runPanelScript();
+    const done = { ...running(0), text: 'Finished executing query at line 12', timer: { started: 0, status: 'done', ms: 35 }, result: 'UPDATE 0 rows <b>', tone: 'warning' };
+    panel.send({ type: 'log', key: FILE.key, state: logState([done]) });
+    assert.match(panel.list.entries[0], /^<div class="msg tone-warning run-done"/);
+    assert.match(panel.list.entries[0], /<span class="msg-timer status-done">after 35 ms<\/span><span class="msg-result">: UPDATE 0 rows &lt;b&gt;<\/span>/);
 });
 
 test('the panel colours how a statement ended from tokens and says it in words', () => {
@@ -1355,7 +1387,7 @@ test('the panel shows uncommitted changes with Commit and Rollback, and a failed
 test('the commit behaviour sits next to Clear on Execute and the open transaction is styled from tokens', () => {
     const source = fs.readFileSync(path.join(ROOT, 'src', 'sessionMessages.ts'), 'utf8');
     const { html } = resolveView();
-    assert.match(html, /<select id="commitMode" class="commit-mode" aria-label="Commit behaviour of this session"[^>]*>\s*<option value="auto" title="[^"]+">Auto-commit<\/option><option value="manual" title="[^"]+">Manual commit<\/option><option value="run" title="[^"]+">Commit per run<\/option>\s*<\/select>\s*<button class="btn btn-sm" id="resetSessionBtn" disabled title="Reset the database session[^"]+">[\s\S]*?Reset Session<\/button>\s*<label class="clear-on-execute"/);
+    assert.match(html, /<select id="commitMode" class="commit-mode" aria-label="Commit behaviour of this session"[^>]*>\s*<option value="auto" title="[^"]+">Auto-commit<\/option><option value="statement" title="[^"]+">Commit per statement<\/option><option value="manual" title="[^"]+">Manual commit<\/option><option value="run" title="[^"]+">Commit per run<\/option>\s*<\/select>\s*<button class="btn btn-sm" id="resetSessionBtn" disabled title="Reset the database session[^"]+">[\s\S]*?Reset Session<\/button>\s*<label class="clear-on-execute"/);
     assert.match(html, /<button class="btn btn-sm" id="commitBtn" hidden title="[^"]+">[\s\S]*?Commit<\/button>/);
     assert.match(html, /<button class="btn btn-sm" id="rollbackBtn" hidden title="[^"]+">[\s\S]*?Rollback<\/button>/);
     assert.match(source, /\.tx-state\.open \{ color: var\(--c-warning\); background: color-mix\(in srgb, var\(--c-warning\) 14%, transparent\); \}/);

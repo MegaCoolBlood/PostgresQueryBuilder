@@ -32,6 +32,10 @@ SQL before it is written.
 - **Sessions that keep their state.** Every Data Viewer, and every SQL file,
   runs on a database session of its own: run a `DO` block or `set_config(…)`
   from the file, then look at the data it prepared with **View Data**.
+- **Know which database you are on.** Give a connection a colour, and the
+  status bar, the views, every panel and the psql console carry it; give it a
+  *Connection SQL* — `SET ROLE`, `SET search_path` — and every session of it
+  starts with that.
 - **Columns that act.** Name a column `pgsql_…`, `url_…` or `ps_…` and every
   value gets a button that runs the statement, opens the link or runs the
   command — a list of blocking sessions with a kill button in each row is one
@@ -87,9 +91,37 @@ under the category **PostgreSQL Query Booster**.
 | SSL | yes | *Verify certificate and host name* (default for new connections), *Require SSL, do not verify the certificate*, *Prefer SSL, fall back to unencrypted*, or *Disable SSL* |
 | CA certificate file | no | PEM file with the CA certificate(s) used to verify the server; the system's trusted certificates when empty |
 | Application name | no | The `application_name` the server shows for this connection in `pg_stat_activity` and its logs; `PostgreSQL Query Booster` when empty |
-| Commit behaviour of new sessions | yes | *Auto-commit* (default), *Manual commit* or *Commit per run* — how the database sessions of this connection commit until you choose otherwise in the *PostgreSQL Messages* panel; see [Commit behaviour](#commit-behaviour) |
+| Commit behaviour of new sessions | yes | *Auto-commit* (default), *Commit per statement*, *Manual commit* or *Commit per run* — how the database sessions of this connection commit until you choose otherwise in the *PostgreSQL Messages* panel; see [Commit behaviour](#commit-behaviour) |
 | Check SQL files with plpgsql_check in this database | no | Offer this connection for [plpgsql_check](#plpgsql_check); only kept when the database has the extension |
+| Connection SQL | no | SQL run at the start of every database session of this connection, the psql console included — `SET ROLE`, `SET search_path`, `set_config(…)`; see below |
+| Color | no | *Red*, *Orange*, *Yellow*, *Green*, *Blue* or *Purple*: marks everything that works on this connection while it is active; see below |
 | AI access (Copilot / MCP) | no | What AI assistants may do on this database, and whether they ask before writing; nothing is allowed by default, see [AI assistants (MCP)](#ai-assistants-mcp) |
+
+**Connection SQL.** What a database session of this connection should always
+start with goes into *Connection SQL*, as one or more statements:
+
+```sql
+SET ROLE app_admin;
+SET search_path TO payroll, public;
+SELECT set_config('payroll.client', '100', false);
+```
+
+It runs on every new connection the extension opens for it — the tables and
+objects views, every Data Viewer and SQL file session, an export — before the
+`search_path` of **Show / Edit search_path** is applied, and in the
+[psql console](#psql-console). A connection whose connection SQL fails is not
+used: the error names the connection and its SQL, and nothing runs without
+it. The SQL must not leave a transaction open; a `BEGIN` without `COMMIT` is
+rolled back and refused. A `SET ROLE` changes what the views can see, just as
+it would in psql.
+
+**Color.** A connection with a *Color* shows it wherever you could otherwise
+mix up databases: the connection in the status bar, the schema nodes of the
+*Tables* and *Objects* views, a stripe along the top of every Data Viewer, the
+SQL editor, the *PostgreSQL Messages* panel and the dialogs, and the tab of
+the psql console. The colours are the chart colours of your theme, so they
+stay readable in light, dark and high-contrast themes; marking a production
+database red and a test database green is the usual choice.
 
 Connections saved before the SSL option existed keep their old behaviour,
 *Prefer SSL*: SSL is attempted first and falls back to an unencrypted
@@ -594,8 +626,10 @@ into the query bar; typing in the query bar updates the builder. The query
 runs only when you press **Run** (`Ctrl+Enter`), and as long as the query bar
 differs from the query that produced the rows, the Data Viewer says *The data
 shows the previous query — press Run to refresh*. Placeholders — `:name`,
-`:'name'`, `:"name"`, `$1` — and PL/pgSQL variables stay in the query bar;
-**Run** asks for their values with the form of **View Data**.
+`:'name'`, `:"name"`, `$1` — stay in the query bar; **Run** asks for their
+values with the form of **View Data**. Nothing else is taken for a variable in
+the Data Viewer — whether the query was typed there or opened from a bookmark,
+the Select History or a script: `CURRENT_DATE` or a PL/pgSQL name is plain SQL.
 
 **New Query Builder** opens an empty Data Viewer on the builder tab, **Open in
 Query Builder** on tables of the *Tables* view starts with them joined, and
@@ -734,8 +768,27 @@ The view keeps the newest 500 queries;
   | Mode | What happens |
   |------|--------------|
   | *Auto-commit* | Every statement is committed as soon as it has run, unless the script opens a transaction itself with `BEGIN`. |
+  | *Commit per statement* | Like *Auto-commit*, and **Execute Selection** also runs a selection of several statements one after the other instead of sending it as one query — which PostgreSQL would run as one transaction. The run stops at the first error; the statements before it stay committed. Meant for scripts with `CREATE INDEX CONCURRENTLY`, `VACUUM` and the like. |
   | *Manual commit* | **Execute File** and **Execute Selection** open a transaction before their first statement, and *Save* in a Data Viewer of the session saves into it. Nothing is permanent until you press **Commit** in the panel or run `COMMIT`; **Rollback** undoes it. |
   | *Commit per run* | Each **Execute File** and **Execute Selection** is one transaction: committed when every statement succeeded, rolled back when one fails or the run is cancelled. The log says which. A transaction you opened yourself before the run is joined and left to you. |
+
+  A script like this one therefore runs in every mode:
+
+  ```sql
+  SET ROLE TO admin;
+  CREATE INDEX CONCURRENTLY orders_customer_idx ON orders (customer_id, created_at);
+  DROP INDEX CONCURRENTLY orders_old_idx;
+  ```
+
+  In any mode, a selection of several statements of which one cannot run in a
+  transaction block runs statement by statement. Before such a statement would
+  land in a transaction anyway — one the session has open, or one an earlier
+  statement opens in *Manual commit* or *Commit per run* — the run asks
+  first, naming the statement and its line: **Run per Statement** runs this
+  run as in *Commit per statement*; with a transaction already open,
+  **Commit and Run per Statement** or **Roll Back and Run per Statement** ends
+  it first (a failed transaction can only be rolled back). The session keeps
+  its mode, and *Cancel* runs nothing.
 
   While the session has an open transaction, the panel says *Uncommitted
   changes* and offers **Commit** and **Rollback**; after a failed statement it
@@ -762,6 +815,40 @@ The view keeps the newest 500 queries;
   far (`statement 3 of 12 · 1 min 05 s elapsed`). The run stops at
   the first statement that fails, names it with its line and puts the cursor
   at the error.
+
+  The log in the *PostgreSQL Messages* panel says what each statement did —
+  **Execute Selection** writes the same entries, one for all its statements
+  when it sends the selection as one query (`DO, UPDATE 3 rows`):
+
+  ```text
+  [09:05:07] payroll.sql — RUN: Finished executing query at line 12 after 12 ms: UPDATE 42 rows
+  [09:05:07] payroll.sql — RUN: Finished executing query at line 15 after 3 ms: DELETE 0 rows — no row matched
+  [09:05:08] payroll.sql — RUN: Execute File ran all 6 statements in 1.2 s: INSERT 10 rows, UPDATE 42 rows, DELETE 0 rows; committed.
+  ```
+
+  An `UPDATE`, `DELETE` or `MERGE` that matched no row is marked as a
+  warning, since a wrong `WHERE` is the usual reason. The closing line of a
+  run that goes statement by statement adds up
+  the rows of every `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `COPY`, says
+  where a run stopped or was cancelled, and how its transaction ended —
+  committed, rolled back or left open.
+- **Placeholders in a script.** **Execute File** and **Execute Selection** ask
+  for the `:name`, `:'name'`, `:"name"` and `$1` placeholders of what they
+  run before the first statement, in one form for the whole run — the form of
+  **View Data**, with its *Types*, *Preview* and remembered values — and fill
+  every statement in with the same values:
+
+  ```sql
+  DELETE FROM payroll.wages_tmp WHERE month BETWEEN :von AND :bis;
+
+  -- @export excel file="exports/Wages {:von} to {:bis}" sheet=Data
+  SELECT * FROM payroll.v_wages WHERE month BETWEEN :von AND :bis;
+  ```
+
+  *Cancel* runs nothing. The `$1` of a `PREPARE` or a `CREATE FUNCTION` is
+  left alone, and a selection that is a single `SELECT` opening in the Data
+  Viewer is asked for there instead. When a filled-in statement fails, the
+  cursor goes to its start.
 - **Export instead of showing.** A comment line `-- @export …` above a query
   sends its result to a file when the query runs through *Execute File* or
   *Execute Selection*, instead of opening it in the Data Viewer:
@@ -803,6 +890,7 @@ The view keeps the newest 500 queries;
   | `{WDAY}` | the day of the week, `1` (Monday) to `7` (Sunday) |
   | `{HOUR}` / `{MIN}` / `{SEC}` | the clock, 24-hour, `00` to `23` / `59` / `59` |
   | `{MSEC}` | the milliseconds, `000` to `999` |
+  | `{:name}` | the value given for the placeholder `:name` when the file runs — see [Placeholders in a script](#sql-editor-and-sql-files) |
 
   Names may be written in any case. A clock placeholder takes an offset:
   `{YR-1}` is last year, `{MON-1}` last month (`12` in January), `{MDAY+1}`
@@ -819,6 +907,17 @@ The view keeps the newest 500 queries;
 
   A month or a year back keeps the day where the month has it and takes its
   last day otherwise: a month back from 31 March is the last day of February.
+
+  A `{:name}` is asked for together with the `:name` placeholders of the
+  statements, and also when only the file name uses it; it takes no offset.
+  A *Date* goes in as `2026-10-28`, a *Plain SQL* literal `'Q3'` without its
+  quotes, and every character a file name may not hold — `\ / : * ? " < > |`
+  — becomes `_`, so a value cannot lead into another folder:
+
+  ```sql
+  -- @export excel file="c:\Users\me\Downloads\Auswertung DEM bis {:bis}" sheet=Data header=true sqlsheet=false
+  SELECT * FROM payroll.v_dem WHERE day <= :bis;
+  ```
 
   Options you leave out are preset like the export dialog of the Data Viewer:
   your saved defaults for that format, otherwise the dialog's own. Without
@@ -895,6 +994,12 @@ connection. Every psql command works there as usual: `\d`, `\dt`, `\x`,
   file, and the terminal is not restored after a window reload.
 - A `search_path` set with **Show / Edit search_path** applies to the console
   as well.
+- The *Connection SQL* of the connection runs first, through a temporary
+  startup file that then loads your own `psqlrc`; the file is deleted when
+  the console closes. If the connection SQL fails, leaves a transaction open
+  or the psql is older than 11, the console disconnects instead of letting
+  you work without it. With a *Color* set, the terminal tab and its icon
+  carry it.
 - On Windows the console is switched to the Windows code page (`chcp`) before
   psql starts, so umlauts and quotation marks are displayed correctly.
 - `psql` is looked up on `PATH` and, on Windows, in

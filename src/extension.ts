@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as os from 'os';
-import { ConnectionManager } from './connectionManager';
+import { ConnectionManager, connectionThemeColor } from './connectionManager';
 import { TableExplorerProvider } from './tableExplorer';
 import { TableWebViewManager } from './tableWebView';
 import { SqlEditorManager } from './sqlEditor';
@@ -33,12 +33,13 @@ import {
     type SelectHistoryEntry
 } from './selectHistory';
 import { SessionMessageLog, SessionMessagesView, noticeMessage } from './sessionMessages';
+import { setActiveConnectionColor } from './webviewUtils';
 import { Logger, getErrorMessage, getErrorStack } from './logger';
 import { formatSqlChecked } from './plpgsqlFormatter';
 import { formatOptionsToRepoConfig } from './repoFormatConfig';
 import { getFormatOptions, isFormatterEnabled } from './formatSettings';
 import { DoubleClickGate } from './doubleClick';
-import { PsqlConsole } from './psqlConsole';
+import { PsqlConsole, removePsqlConsoleFiles } from './psqlConsole';
 import { ExecutableValueRunner } from './executableColumns';
 import { ExportService } from './exportService';
 import { ADD_EXPORT_INSTRUCTION_COMMAND, ExportInstructionAssist } from './exportInstructionAssist';
@@ -518,6 +519,9 @@ export function activate(context: vscode.ExtensionContext) {
         // Run in a Data Viewer asks the values of the query's placeholders with the View Data form.
         tableWebViewManager.setVariableValuePrompt((sql, variables) =>
             viewDataFromSelect.askForVariableValues(sql, { variables, actionLabel: 'Run' }));
+        // Execute File and Execute Selection ask all placeholders of a run at once, with the same form.
+        sqlFileSessions.setVariablePrompt((sql, names, actionLabel) =>
+            viewDataFromSelect.askForVariableInputs(sql, names, actionLabel));
 
         statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
         statusBarItem.command = 'postgresQueryBuilder.selectConnection';
@@ -785,7 +789,12 @@ export function activate(context: vscode.ExtensionContext) {
         connectionManager.onConnectionChanged(() => {
             updateStatusBar();
             tableExplorer.refresh();
+            const activeConfig = connectionManager.getActiveConnectionConfig();
+            treeView.description = activeConfig?.name;
+            objectsTreeView.description = activeConfig?.name;
+            setActiveConnectionColor(activeConfig);
         });
+        setActiveConnectionColor(connectionManager.getActiveConnectionConfig());
 
         outputChannel.appendLine('[activate] done');
         traceActivation(context, 'activate: done');
@@ -801,16 +810,19 @@ export function activate(context: vscode.ExtensionContext) {
             const config = connectionManager.getActiveConnectionConfig();
             statusBarItem.text = `$(database) ${config?.name || 'PostgreSQL'}`;
             statusBarItem.tooltip = `Connected to ${config?.host}:${config?.port}/${config?.database}`;
+            statusBarItem.color = connectionThemeColor(config);
             statusBarItem.backgroundColor = undefined;
         } else {
             statusBarItem.text = '$(database) Disconnected';
             statusBarItem.tooltip = 'Click to select a PostgreSQL connection';
+            statusBarItem.color = undefined;
             statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
         }
     }
 }
 
 export function deactivate() {
+    removePsqlConsoleFiles();
     if (connectionManager) {
         connectionManager.dispose();
     }

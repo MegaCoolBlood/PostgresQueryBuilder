@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { buildHtmlDocument } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor } from './webviewUtils';
 import { icon } from './webviewAssets';
 
 export class SearchViewProvider implements vscode.WebviewViewProvider {
@@ -38,6 +38,7 @@ export class SearchViewProvider implements vscode.WebviewViewProvider {
         };
 
         webviewView.webview.html = this._getHtml(webviewView.webview);
+        followActiveConnectionColor(webviewView);
 
         webviewView.webview.onDidReceiveMessage((message) => {
             if (message.type === 'filter') {

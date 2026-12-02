@@ -17,10 +17,12 @@ import {
     buildSslOptions,
     connectionConfigFromForm,
     connectionFingerprint,
+    connectionThemeColor,
     customApplicationName,
     decideStoredPassword,
     effectiveSslMode,
     findUserOnlySettings,
+    runConnectionSql,
     sessionClientConfig,
     sslModeError
 } from '../connectionManager';
@@ -123,10 +125,12 @@ test('a successful connect replaces and ends the previous pool and announces the
 
 /**
  * A real pg Pool whose clients are stand-ins: they connect at once, answer
- * every query, and can be made to fail like a connection the server dropped.
+ * every query (or fail those matching `failQuery`), and can be made to fail
+ * like a connection the server dropped.
  */
-function realPoolFactory() {
+function realPoolFactory(failQuery?: RegExp) {
     const clients: EventEmitter[] = [];
+    const queries: string[] = [];
     class StandInClient extends EventEmitter {
         _queryable = true;
         _ending = false;
@@ -136,8 +140,14 @@ function realPoolFactory() {
             clients.push(this);
         }
         connect(cb: (err: Error | null) => void) { process.nextTick(() => cb(null)); }
-        query(_text: string, _values: unknown, cb: (err: Error | null, res: unknown) => void) {
-            process.nextTick(() => cb(null, { rows: [{ search_path: 'public' }] }));
+        query(text: string, values?: unknown, cb?: (err: Error | null, res: unknown) => void) {
+            if (typeof values === 'function') cb = values as typeof cb;
+            queries.push(text);
+            const error = failQuery?.test(text) ? new Error('role "admin" does not exist') : null;
+            const result = { rows: [{ search_path: 'public' }] };
+            if (!cb) return error ? Promise.reject(error) : Promise.resolve(result);
+            process.nextTick(() => error ? cb!(error, undefined) : cb!(null, result));
+            return undefined;
         }
         end(cb?: () => void) {
             this._ending = true;
@@ -148,7 +158,7 @@ function realPoolFactory() {
         isConnected() { return !this._ending; }
     }
     const factory = (config: PoolConfig) => new Pool({ ...config, Client: StandInClient as any });
-    return { factory, clients };
+    return { factory, clients, queries };
 }
 
 test('a pooled connection that breaks while idle is discarded and logged instead of thrown', async () => {
@@ -591,6 +601,7 @@ test('the connection form marks a connection for plpgsql_check with a checkbox, 
 });
 
 test('connectionConfigFromForm stores a commit mode other than auto-commit, and nothing for auto-commit', () => {
+    assert.equal(connectionConfigFromForm({ ...formMessage, commitMode: 'statement' }).commitMode, 'statement');
     assert.equal(connectionConfigFromForm({ ...formMessage, commitMode: 'manual' }).commitMode, 'manual');
     assert.equal(connectionConfigFromForm({ ...formMessage, commitMode: 'run' }).commitMode, 'run');
     assert.equal('commitMode' in connectionConfigFromForm({ ...formMessage, commitMode: 'auto' }), false);
@@ -602,7 +613,7 @@ test('the connection form offers the commit behaviour of new sessions, prefilled
     const cm = createManager(fakePoolFactory().factory);
     const html: string = (cm as any).getConnectionFormHtml({ cspSource: 'vscode-webview:' });
 
-    assert.match(html, /<label for="commitMode">Commit behaviour of new sessions<\/label>\s*<select id="commitMode">\s*<option value="auto">Auto-commit<\/option>\s*<option value="manual">Manual commit<\/option>\s*<option value="run">Commit per run<\/option>\s*<\/select>/);
+    assert.match(html, /<label for="commitMode">Commit behaviour of new sessions<\/label>\s*<select id="commitMode">\s*<option value="auto">Auto-commit<\/option>\s*<option value="statement">Commit per statement<\/option>\s*<option value="manual">Manual commit<\/option>\s*<option value="run">Commit per run<\/option>\s*<\/select>/);
     assert.match(html, /if \(msg\.commitMode\) document\.getElementById\('commitMode'\)\.value = msg\.commitMode;/);
     assert.match(html, /const commitMode = document\.getElementById\('commitMode'\)\.value;/);
 });
@@ -647,4 +658,160 @@ test('openClientFor connects to a saved connection that is not the active one, w
     assert.equal(client, sessions.clients[0]);
     assert.deepEqual([sessions.clients[0].config.database, sessions.clients[0].config.port, sessions.clients[0].config.password], ['qa', 5433, 'secret']);
     assert.equal(cm.isConnected(), false, 'the active connection is not touched');
+});
+
+// ===== connection SQL =====
+
+const withRole: ConnectionConfig = { ...prod, connectionSql: 'SET ROLE admin;\nSET statement_timeout = 0;' };
+
+/** A client that records its queries and reports the given transaction status. */
+function recordingClient(status = 'I', failure?: Error) {
+    const queries: Array<{ sql: string; params?: unknown[] }> = [];
+    return {
+        queries,
+        async query(sql: string, params?: unknown[]) {
+            queries.push(params === undefined ? { sql } : { sql, params });
+            if (failure && sql !== 'ROLLBACK') throw failure;
+            return { rows: [] };
+        },
+        getTransactionStatus: () => status
+    };
+}
+
+test('runConnectionSql sends the connection SQL as one query and nothing when it is blank', async () => {
+    const client = recordingClient();
+    await runConnectionSql(client, withRole);
+    await runConnectionSql(client, { ...prod, connectionSql: '  \n ' });
+    await runConnectionSql(client, prod);
+    assert.deepEqual(client.queries, [{ sql: 'SET ROLE admin;\nSET statement_timeout = 0;' }]);
+});
+
+test('runConnectionSql names the connection when its SQL fails', async () => {
+    const client = recordingClient('I', new Error('role "admin" does not exist'));
+    await assert.rejects(
+        () => runConnectionSql(client, withRole),
+        { message: 'The connection SQL of "prod" failed: role "admin" does not exist' }
+    );
+});
+
+test('runConnectionSql rolls back a transaction the connection SQL left open and refuses the session', async () => {
+    const client = recordingClient('T');
+    await assert.rejects(
+        () => runConnectionSql(client, { ...prod, connectionSql: 'BEGIN; SET LOCAL ROLE admin' }),
+        /The connection SQL of "prod" left a transaction open; end it with COMMIT\./
+    );
+    assert.deepEqual(client.queries.map((q) => q.sql), ['BEGIN; SET LOCAL ROLE admin', 'ROLLBACK']);
+});
+
+test('a pool prepares every new connection with the connection SQL first, then the search_path override', async () => {
+    const { factory, pools } = fakePoolFactory();
+    const cm = createManager(factory);
+    await connect(cm, withRole);
+    await cm.setSearchPath('payroll, public');
+
+    const client = recordingClient();
+    await pools[0].config.onConnect!(client as any);
+    await pools[1].config.onConnect!(client as any);
+
+    assert.deepEqual(client.queries, [
+        { sql: 'SET ROLE admin;\nSET statement_timeout = 0;' },
+        { sql: 'SET ROLE admin;\nSET statement_timeout = 0;' },
+        { sql: "SELECT set_config('search_path', $1, false)", params: ['payroll, public'] }
+    ]);
+});
+
+test('a pool of a connection without connection SQL or search_path override prepares nothing', async () => {
+    const { factory, pools } = fakePoolFactory();
+    const cm = createManager(factory);
+    await connect(cm, prod);
+    assert.equal(pools[0].config.onConnect, undefined);
+    assert.equal((cm as any).currentPoolConfig.onConnect, undefined, 'the hook is not kept in the stored pool settings');
+});
+
+test('a connection whose connection SQL fails is refused and never becomes active', async () => {
+    const { factory, queries } = realPoolFactory(/^SET ROLE/);
+    const cm = createManager(factory);
+
+    await assert.rejects(() => connect(cm, withRole), /The connection SQL of "prod" failed: role "admin" does not exist/);
+    assert.equal(cm.isConnected(), false);
+    assert.deepEqual(queries, ['SET ROLE admin;\nSET statement_timeout = 0;']);
+});
+
+test('every pooled connection runs the connection SQL before the first query on it', async () => {
+    const { factory, queries } = realPoolFactory();
+    const cm = createManager(factory);
+    try {
+        await connect(cm, withRole);
+        assert.deepEqual(queries.slice(0, 2), ['SET ROLE admin;\nSET statement_timeout = 0;', 'SHOW search_path']);
+    } finally {
+        await cm.disconnect();
+    }
+});
+
+test('a session client runs the connection SQL before the search_path override', async () => {
+    const { factory } = fakePoolFactory();
+    const sessions = fakeSessionClients();
+    const cm = createManager(factory, {}, sessions.factory);
+    await connect(cm, withRole);
+    await cm.setSearchPath('payroll, public');
+
+    await cm.openSessionClient();
+
+    assert.deepEqual(sessions.clients[0].queries, [
+        { sql: 'SET ROLE admin;\nSET statement_timeout = 0;', params: undefined },
+        { sql: "SELECT set_config('search_path', $1, false)", params: ['payroll, public'] }
+    ]);
+});
+
+test('a session client whose connection SQL fails is ended and the error passed on', async () => {
+    const { factory } = fakePoolFactory();
+    const sessions = fakeSessionClients();
+    const failing = (config: any) => {
+        const client = sessions.factory(config);
+        client.query = async () => { throw new Error('permission denied to set role "admin"'); };
+        return client;
+    };
+    const cm = createManager(factory, {}, failing);
+    await connect(cm, withRole);
+
+    await assert.rejects(() => cm.openSessionClient(), /The connection SQL of "prod" failed: permission denied to set role "admin"/);
+    assert.equal(sessions.clients[0].ended, true);
+});
+
+test('openClientFor runs the connection SQL of the connection it opens', async () => {
+    const sessions = fakeSessionClients();
+    const secrets: Record<string, string> = {};
+    const cm = createManager(fakePoolFactory().factory, secrets, sessions.factory);
+    const check: ConnectionConfig = { name: 'check', host: '127.0.0.1', port: 5433, database: 'qa', user: 'bob', sslMode: 'disable', connectionSql: 'SET ROLE checker' };
+    await (cm as any).storePassword(check, 'secret');
+    await cm.openClientFor(check);
+    assert.deepEqual(sessions.clients[0].queries, [{ sql: 'SET ROLE checker', params: undefined }]);
+});
+
+test('connectionConfigFromForm stores the connection SQL trimmed and a known colour, nothing otherwise', () => {
+    const config = connectionConfigFromForm({ ...formMessage, connectionSql: '\n SET ROLE admin; \n', color: 'Red' });
+    assert.equal(config.connectionSql, 'SET ROLE admin;');
+    assert.equal(config.color, 'red');
+    const blank = connectionConfigFromForm({ ...formMessage, connectionSql: '   ', color: '' });
+    assert.equal('connectionSql' in blank, false);
+    assert.equal('color' in blank, false);
+    assert.equal('color' in connectionConfigFromForm({ ...formMessage, color: 'magenta' }), false);
+});
+
+test('the connection form has a connection SQL field and a colour choice, prefilled and posted', () => {
+    const cm = createManager(fakePoolFactory().factory);
+    const html: string = (cm as any).getConnectionFormHtml({ cspSource: 'vscode-webview:' });
+    assert.match(html, /<label for="connectionSql">Connection SQL \(optional\)<\/label>\s*<textarea id="connectionSql"/);
+    assert.match(html, /Runs at the start of every database session of this connection/);
+    assert.match(html, /<select id="color">\s*<option value="">None<\/option>\s*<option value="red">Red<\/option>[\s\S]*<option value="purple">Purple<\/option>\s*<\/select>/);
+    assert.match(html, /document\.getElementById\('connectionSql'\)\.value = msg\.connectionSql \|\| '';/);
+    assert.match(html, /document\.getElementById\('color'\)\.value = msg\.color \|\| '';/);
+    assert.match(html, /type: 'connect', ai, connectionSql, color,/);
+});
+
+test('a connection colour becomes the theme chart colour of that name; anything else has none', () => {
+    assert.equal(connectionThemeColor({ color: 'Green' })?.id, 'charts.green');
+    for (const config of [{}, { color: 'magenta' }, null, undefined]) {
+        assert.equal(connectionThemeColor(config), undefined, JSON.stringify(config));
+    }
 });

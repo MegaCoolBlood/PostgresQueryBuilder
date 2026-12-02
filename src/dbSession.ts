@@ -32,19 +32,24 @@ export type QueryFn = (sql: string, params?: unknown[]) => Promise<QueryResult>;
 
 /**
  * When the work of a session becomes permanent:
- * - `auto`   — every statement is committed as soon as it has run.
- * - `manual` — Execute opens a transaction; nothing is permanent until the
- *              user commits it (the panel's *Commit*, or `COMMIT`).
- * - `run`    — each Execute File / Execute Selection is one transaction,
- *              committed when every statement succeeded and rolled back otherwise.
+ * - `auto`      — every statement is committed as soon as it has run.
+ * - `statement` — like `auto`, and Execute Selection also runs the statements
+ *                 of a selection one by one instead of as one query, so a
+ *                 statement PostgreSQL refuses inside a transaction block
+ *                 (`CREATE INDEX CONCURRENTLY`) can stand among others.
+ * - `manual`    — Execute opens a transaction; nothing is permanent until the
+ *                 user commits it (the panel's *Commit*, or `COMMIT`).
+ * - `run`       — each Execute File / Execute Selection is one transaction,
+ *                 committed when every statement succeeded and rolled back otherwise.
  */
-export type CommitMode = 'auto' | 'manual' | 'run';
+export type CommitMode = 'auto' | 'statement' | 'manual' | 'run';
 
-export const COMMIT_MODES: ReadonlyArray<CommitMode> = ['auto', 'manual', 'run'];
+export const COMMIT_MODES: ReadonlyArray<CommitMode> = ['auto', 'statement', 'manual', 'run'];
 
 /** How a commit mode is offered to the user. */
 export const COMMIT_MODE_LABELS: Readonly<Record<CommitMode, string>> = {
     auto: 'Auto-commit',
+    statement: 'Commit per statement',
     manual: 'Manual commit',
     run: 'Commit per run'
 };
@@ -52,6 +57,9 @@ export const COMMIT_MODE_LABELS: Readonly<Record<CommitMode, string>> = {
 /** What a commit mode does, for a tooltip. */
 export const COMMIT_MODE_DESCRIPTIONS: Readonly<Record<CommitMode, string>> = {
     auto: 'Every statement is committed as soon as it has run.',
+    statement: 'Each statement is committed on its own as soon as it has run, and Execute Selection runs the statements of a selection '
+        + 'one after the other instead of as one query; the run stops at the first error and the statements before it stay committed. '
+        + 'For scripts with CREATE INDEX CONCURRENTLY, VACUUM and other statements that cannot run in a transaction.',
     manual: 'Execute opens a transaction; nothing is permanent until you press Commit or run COMMIT.',
     run: 'Each Execute File or Execute Selection is one transaction: committed when every statement succeeded, rolled back when one fails or is cancelled.'
 };
@@ -59,6 +67,11 @@ export const COMMIT_MODE_DESCRIPTIONS: Readonly<Record<CommitMode, string>> = {
 /** The commit mode `value` names; `auto` for anything else, the behaviour before the choice existed. */
 export function parseCommitMode(value: unknown): CommitMode {
     return COMMIT_MODES.includes(value as CommitMode) ? value as CommitMode : 'auto';
+}
+
+/** Whether every statement in `mode` is committed on its own, so Execute never opens a transaction. */
+export function autoCommits(mode: CommitMode): boolean {
+    return mode === 'auto' || mode === 'statement';
 }
 
 /**
@@ -81,8 +94,76 @@ const OUTSIDE_TRANSACTION = new RegExp(
 
 /** Whether `sql` must run without a transaction opened for it; leading comments are skipped. */
 export function runsOutsideTransaction(sql: string): boolean {
-    const code = String(sql).replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/, '');
-    return OUTSIDE_TRANSACTION.test(code);
+    return OUTSIDE_TRANSACTION.test(leadingCode(sql));
+}
+
+/** `sql` without the blanks and comments in front of it. */
+function leadingCode(sql: string): string {
+    return String(sql).replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/, '');
+}
+
+const TRANSACTION_CONTROL = /^(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|PREPARE\s+TRANSACTION)\b/i;
+
+/**
+ * Whether PostgreSQL refuses `sql` inside a transaction block —
+ * `CREATE INDEX CONCURRENTLY`, `VACUUM`, `COMMIT PREPARED` … — unlike the
+ * statements that control the transaction themselves.
+ */
+export function refusedInTransaction(sql: string): boolean {
+    const code = leadingCode(sql);
+    return /^(?:COMMIT|ROLLBACK)\s+PREPARED\b/i.test(code)
+        || (OUTSIDE_TRANSACTION.test(code) && !TRANSACTION_CONTROL.test(code));
+}
+
+/** Whether `code` opens a transaction block, ends it, or leaves it as it is. */
+function transactionEffect(code: string): 'begin' | 'end' | undefined {
+    if (/^(?:BEGIN|START\s+TRANSACTION)\b/i.test(code)) return 'begin';
+    if (/^(?:COMMIT|END|ROLLBACK|ABORT)\b/i.test(code)) {
+        // ROLLBACK TO SAVEPOINT stays in the transaction; … AND CHAIN starts the next one.
+        if (/^ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b/i.test(code)) return undefined;
+        return /\bAND\s+CHAIN\b/i.test(code) && !/\bAND\s+NO\s+CHAIN\b/i.test(code) ? undefined : 'end';
+    }
+    return /^PREPARE\s+TRANSACTION\b/i.test(code) ? 'end' : undefined;
+}
+
+/**
+ * A statement of a run that PostgreSQL would refuse because the run puts it
+ * in a transaction block: one the session had `open` before the run, or one
+ * an earlier statement `opened` because of the commit mode.
+ */
+export interface StatementInTransaction {
+    index: number;
+    transaction: 'open' | 'opened';
+}
+
+/**
+ * The first of `statements`, run in `mode`, that must run outside a
+ * transaction but would land in one — or null. A transaction the run's own
+ * `BEGIN` opens is the author's choice and is not reported.
+ */
+export function statementRefusedInTransaction(
+    mode: CommitMode,
+    statements: ReadonlyArray<string>,
+    transactionOpen: boolean
+): StatementInTransaction | null {
+    let inside: 'open' | 'opened' | 'script' | null = transactionOpen ? 'open' : null;
+    for (let index = 0; index < statements.length; index++) {
+        const code = leadingCode(statements[index]);
+        if (refusedInTransaction(code)) {
+            if (inside === 'script') return null;
+            if (inside) return { index, transaction: inside };
+            continue;
+        }
+        const effect = transactionEffect(code);
+        if (effect === 'begin') {
+            inside ??= 'script';
+        } else if (effect === 'end') {
+            inside = null;
+        } else if (!inside && !autoCommits(mode) && !OUTSIDE_TRANSACTION.test(code)) {
+            inside = 'opened';
+        }
+    }
+    return null;
 }
 
 /**
@@ -158,6 +239,8 @@ export class DbSession implements QueryExecutor {
     /** The transaction state last announced, so a change is announced once. */
     private announcedState: TransactionState = 'none';
     private interruptionCount = 0;
+    /** The commit mode of the Execute running now, when it differs from the session's own. */
+    private commitModeOverride: CommitMode | undefined;
 
     constructor(
         readonly key: string,
@@ -195,7 +278,22 @@ export class DbSession implements QueryExecutor {
 
     /** When the work of this session becomes permanent; see {@link CommitMode}. */
     get commitMode(): CommitMode {
-        return this.host.commitMode(this);
+        return this.commitModeOverride ?? this.host.commitMode(this);
+    }
+
+    /**
+     * Run `work` — one Execute — with the session in `mode` instead of its own
+     * commit mode, which stays as it was; without a `mode` just run it.
+     */
+    async withCommitMode<T>(mode: CommitMode | undefined, work: () => Promise<T>): Promise<T> {
+        if (!mode) return work();
+        const previous = this.commitModeOverride;
+        this.commitModeOverride = mode;
+        try {
+            return await work();
+        } finally {
+            this.commitModeOverride = previous;
+        }
     }
 
     /** Run `work` on the session's connection once every earlier statement is done. */
@@ -219,13 +317,13 @@ export class DbSession implements QueryExecutor {
      * {@link run} use {@link beginOn} instead.
      */
     beginForStatement(sql: string): Promise<boolean> {
-        if (this.commitMode === 'auto' || runsOutsideTransaction(sql)) return Promise.resolve(false);
+        if (autoCommits(this.commitMode) || runsOutsideTransaction(sql)) return Promise.resolve(false);
         return this.run((client) => this.beginOn(client, sql));
     }
 
     /** {@link beginForStatement} on `client`, from inside {@link run}. */
     async beginOn(client: SessionClient, sql: string): Promise<boolean> {
-        if (this.commitMode === 'auto' || transactionStatus(client) !== 'I' || runsOutsideTransaction(sql)) {
+        if (autoCommits(this.commitMode) || transactionStatus(client) !== 'I' || runsOutsideTransaction(sql)) {
             return false;
         }
         await client.query('BEGIN');

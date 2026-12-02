@@ -133,12 +133,29 @@ fits:
 | `--c-success` | inserted / added |
 | `--c-info` | informational / duplicated |
 | `--c-code-bg` | inline and block code background |
+| `--c-connection` | colour of the page's connection (see below); `transparent` when it has none |
 | `--font-mono` | SQL, identifiers, values |
 
 State tints are mixed from these, never hardcoded:
 `background: color-mix(in srgb, var(--c-warning) 12%, transparent);`
 (`color-mix` needs Chromium ≥ 111; the engine requirement is VS Code ≥ 1.101, so
 it is safe.)
+
+**Connection colour** — a saved connection can carry one of six colours (red,
+orange, yellow, green, blue, purple). The host marks `<body>` with
+`data-connection-color`, and `shared.css` maps it to the theme's chart colour
+of that name (`--vscode-charts-red`, …) in `--c-connection`. A marked page
+shows a 3px stripe along its top edge (`body::before`, `--z-menu`, so even an
+open dialog shows it); a label that names the connection gets
+`class="connection-mark"` for a coloured left edge and needs at least `--sp-2`
+of left padding of its own. Never pick the colour yourself:
+
+- `buildHtmlDocument()` marks the page with the active connection; pass
+  `connection` when the page belongs to another one (the connection form).
+- Call `followActiveConnectionColor(panelOrView)` once per panel or view so a
+  connection switch recolours it (`connectionColor` message, handled by the
+  script `buildHtmlDocument()` prepends).
+- The Data Viewer gets the colour with its `connectionChanged` message.
 
 ---
 

@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { ConnectionManager } from './connectionManager';
+import { ConnectionManager, connectionThemeColor } from './connectionManager';
 import { buildRelationListQuery, buildSchemaRelationListQuery } from './queryRunner';
 import { getErrorMessage, Logger } from './logger';
 import {
@@ -270,7 +270,7 @@ export class TableExplorerProvider implements vscode.TreeDataProvider<TreeNode> 
             const label: vscode.TreeItemLabel = { label: element.schema, highlights };
             const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Expanded);
             item.id = this.nodeId(element);
-            item.iconPath = new vscode.ThemeIcon('symbol-namespace');
+            item.iconPath = new vscode.ThemeIcon('symbol-namespace', connectionThemeColor(this.connectionManager.getActiveConnectionConfig()));
             item.contextValue = element.status === 'repoOnly' ? 'schema.repoOnly' : 'schema';
             this.decorate(item, element.status, `Schema ${element.schema}`);
             return item;

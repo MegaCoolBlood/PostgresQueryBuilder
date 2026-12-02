@@ -14,9 +14,10 @@ import {
     substituteTypedVariables,
     type CatalogColumn,
     type ColumnTypeLookup,
+    type VariableAnswers,
     type VariableInput
 } from './sqlVariableValues';
-import { buildHtmlDocument } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor } from './webviewUtils';
 import { getDateTimePickerAssets, icon } from './webviewAssets';
 import { Logger } from './logger';
 
@@ -81,15 +82,31 @@ export class ViewDataFromSelect {
     async askForVariableValues(sql: string, options: { variables?: readonly string[]; actionLabel?: string } = {}): Promise<string | undefined> {
         const found = options.variables ?? queryVariableNames(sql);
         if (found.length === 0) return sql;
+        const answers = await this.askForVariableInputs(sql, found, options.actionLabel ?? 'View Data');
+        if (!answers) return undefined;
+        return substituteTypedVariables(sql, answers.inputs, { thousandSeparator: answers.thousandSeparator }).sql;
+    }
+
+    /**
+     * Ask for the values of `names` — variables of `sql`, or names only used
+     * elsewhere, such as in the file name of an export — with the typed
+     * variables form, whose preview shows `sql` with the values filled in.
+     * The entered values and types are remembered for next time; names that
+     * are columns of the tables of `sql` are not asked. Undefined when the
+     * user cancels.
+     */
+    async askForVariableInputs(sql: string, names: readonly string[], actionLabel: string): Promise<VariableAnswers | undefined> {
+        const thousandSeparator = vscode.workspace.getConfiguration('postgresQueryBuilder').get<string>('thousandSeparator', ' ');
+        if (names.length === 0) return { inputs: {}, thousandSeparator };
 
         // Drop identifiers that are actually columns of the referenced tables;
         // only the remaining (true) variables should be prompted for.
         const catalog = await this.loadColumnCatalog(sql);
         const variables = catalog.knownColumns.size === 0
-            ? found
-            : found.filter(v => !catalog.knownColumns.has(v.toLowerCase()));
+            ? names
+            : names.filter(v => !catalog.knownColumns.has(v.toLowerCase()));
 
-        if (variables.length === 0) return sql;
+        if (variables.length === 0) return { inputs: {}, thousandSeparator };
 
         const cache = this.getCache();
         const guesses = guessVariableKinds(sql, catalog.lookup);
@@ -98,14 +115,12 @@ export class ViewDataFromSelect {
             ...initialVariableInput(cache[name.toLowerCase()], guesses.get(name.toLowerCase()))
         }));
 
-        const thousandSeparator = vscode.workspace.getConfiguration('postgresQueryBuilder').get<string>('thousandSeparator', ' ');
-        const inputs = await this.promptForVariables(sql, prefilled, thousandSeparator, options.actionLabel ?? 'View Data');
+        const inputs = await this.promptForVariables(sql, prefilled, thousandSeparator, actionLabel);
         if (!inputs) return undefined;
 
         // Persist the supplied values and types for next time.
         await this.context.globalState.update(VARIABLE_CACHE_KEY, mergeVariableCache(cache, inputs));
-
-        return substituteTypedVariables(sql, inputs, { thousandSeparator }).sql;
+        return { inputs, thousandSeparator };
     }
 
     /**
@@ -179,6 +194,7 @@ export class ViewDataFromSelect {
             const names = variables.map(v => v.name);
 
             panel.webview.html = this.getModalHtml(panel.webview, sql, variables, actionLabel);
+            followActiveConnectionColor(panel);
 
             panel.webview.onDidReceiveMessage((message) => {
                 if (message.command === 'preview' || message.command === 'submit') {
