@@ -272,6 +272,20 @@ test('askForVariableValues fills in the entered values, remembers them and retur
     assert.equal(prompts[1].label, 'View Data');
 });
 
+test('askForVariableInputs asks the given names, also one only a file name holds, and hands back the typed values', async () => {
+    const { view, prompts, state, answer } = viewWithCatalog([{ tbl: 't', col: 'id', type: 'integer' }]);
+    assert.deepEqual(await view.askForVariableInputs('SELECT 1', [], 'Execute'), { inputs: {}, thousandSeparator: ' ' });
+    assert.equal(prompts.length, 0, 'nothing to ask, no form');
+
+    answer({ ':id': { value: '42', kind: 'number' }, ':stand': { value: 'Q3', kind: 'string' } });
+    const answers = await view.askForVariableInputs('SELECT * FROM t WHERE id = :id', [':id', ':stand'], 'Execute');
+    assert.deepEqual(answers, { inputs: { ':id': { value: '42', kind: 'number' }, ':stand': { value: 'Q3', kind: 'string' } }, thousandSeparator: ' ' });
+    assert.deepEqual(prompts.map(p => [p.names, p.label]), [[[':id', ':stand'], 'Execute']]);
+    assert.ok(state.viewDataVariableCache, 'remembered for next time');
+    answer(undefined);
+    assert.equal(await view.askForVariableInputs('SELECT :id', [':id'], 'Execute'), undefined);
+});
+
 test('the variables form names its run button after the action', () => {
     const view = new ViewDataFromSelect({} as any, {} as any, {} as any);
     const html: string = (view as any).getModalHtml({ cspSource: 'vscode-resource:' }, 'SELECT :id', [{ name: ':id', value: '', kind: 'sql' }], 'Run');

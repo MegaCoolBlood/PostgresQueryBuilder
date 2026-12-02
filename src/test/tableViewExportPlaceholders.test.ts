@@ -53,10 +53,18 @@ test('the chosen placeholder replaces what was typed of it and the cursor goes b
 // ===== targetPreviewText =====
 
 test('the preview line tells where the file goes, that it is asked for, or what is wrong', () => {
-    assert.deepEqual(targetPreviewText({ path: 'C:\\work\\o_2026.csv' }), { tone: '', text: 'If the SQL file ran now, the file would be ', path: 'C:\\work\\o_2026.csv' });
-    assert.deepEqual(targetPreviewText({ ask: true }), { tone: '', text: 'No file name: a save dialog asks for the file each time the SQL file runs.', path: '' });
-    assert.deepEqual(targetPreviewText({ error: '{YR-x} is no placeholder' }), { tone: 'error', text: '{YR-x} is no placeholder', path: '' });
-    assert.deepEqual(targetPreviewText(undefined), { tone: '', text: '', path: '' });
+    assert.deepEqual(targetPreviewText({ path: 'C:\\work\\o_2026.csv' }), { tone: '', text: 'If the SQL file ran now, the file would be ', path: 'C:\\work\\o_2026.csv', after: '.' });
+    assert.deepEqual(
+        targetPreviewText({ path: 'C:\\work\\o_{:bis}.csv', asks: ['{:bis}'] }).after,
+        ', with {:bis} filled in from the value asked when it runs.'
+    );
+    assert.deepEqual(
+        targetPreviewText({ path: 'C:\\work\\o_{:von}_{:bis}_{:kunde}.csv', asks: ['{:von}', '{:bis}', '{:kunde}'] }).after,
+        ', with {:von}, {:bis} and {:kunde} filled in from the values asked when it runs.'
+    );
+    assert.deepEqual(targetPreviewText({ ask: true }), { tone: '', text: 'No file name: a save dialog asks for the file each time the SQL file runs.', path: '', after: '' });
+    assert.deepEqual(targetPreviewText({ error: '{YR-x} is no placeholder' }), { tone: 'error', text: '{YR-x} is no placeholder', path: '', after: '' });
+    assert.deepEqual(targetPreviewText(undefined), { tone: '', text: '', path: '', after: '' });
 });
 
 // ===== markup and wiring =====
