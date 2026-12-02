@@ -33,6 +33,7 @@ import {
     type SelectHistoryEntry
 } from './selectHistory';
 import { SessionMessageLog, SessionMessagesView, noticeMessage } from './sessionMessages';
+import { setActiveConnectionColor } from './webviewUtils';
 import { Logger, getErrorMessage, getErrorStack } from './logger';
 import { formatSqlChecked } from './plpgsqlFormatter';
 import { formatOptionsToRepoConfig } from './repoFormatConfig';
@@ -788,7 +789,9 @@ export function activate(context: vscode.ExtensionContext) {
             const activeConfig = connectionManager.getActiveConnectionConfig();
             treeView.description = activeConfig?.name;
             objectsTreeView.description = activeConfig?.name;
+            setActiveConnectionColor(activeConfig);
         });
+        setActiveConnectionColor(connectionManager.getActiveConnectionConfig());
 
         outputChannel.appendLine('[activate] done');
         traceActivation(context, 'activate: done');

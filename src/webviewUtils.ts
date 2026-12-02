@@ -1,5 +1,7 @@
 import { randomBytes } from 'crypto';
 import type * as vscode from 'vscode';
+import { ConnectionColor, parseConnectionColor } from './connectionColors';
+import { Logger } from './logger';
 import { getIconSprite, getSharedStyles } from './webviewAssets';
 
 /**
@@ -64,6 +66,65 @@ export interface WebviewHtmlOptions {
      * its own markup.
      */
     includeSharedAssets?: boolean;
+    /**
+     * The connection whose colour marks the page. Defaults to the active
+     * connection; pass the connection (or null for none) when the page belongs
+     * to another one, such as the form editing it.
+     */
+    connection?: { color?: unknown } | null;
+}
+
+/** The message that tells a page the colour of the active connection changed. */
+export const CONNECTION_COLOR_MESSAGE = 'connectionColor';
+
+/** Marks the page with the colour the host reports; shared.css draws it. */
+const CONNECTION_COLOR_SCRIPT = `window.addEventListener('message', (event) => {
+    const msg = event.data;
+    if (!msg || msg.type !== '${CONNECTION_COLOR_MESSAGE}') return;
+    if (msg.color) document.body.dataset.connectionColor = msg.color;
+    else delete document.body.dataset.connectionColor;
+});`;
+
+let activeConnectionColor: ConnectionColor | undefined;
+const connectionColorFollowers = new Set<vscode.Webview>();
+
+/** The `<body>` attribute that marks a page with the colour of `connection`, or '' for none. */
+export function connectionColorAttribute(connection: { color?: unknown } | null | undefined): string {
+    const color = parseConnectionColor(connection?.color);
+    return color ? ` data-connection-color="${color}"` : '';
+}
+
+/** The page of a panel or view; a view also reports when it is shown again. */
+export type ConnectionColorHost = Pick<vscode.WebviewView, 'webview'>
+    & Partial<Pick<vscode.WebviewView, 'visible' | 'onDidDispose' | 'onDidChangeVisibility'>>;
+
+/** Keep the page of `host` marked with the colour of whichever connection is active. */
+export function followActiveConnectionColor(host: ConnectionColorHost): void {
+    const webview = host.webview;
+    connectionColorFollowers.add(webview);
+    // A view without retainContextWhenHidden reloads its first HTML when shown again.
+    const visibility = host.onDidChangeVisibility?.(() => {
+        if (host.visible) postConnectionColor(webview);
+    });
+    host.onDidDispose?.(() => {
+        connectionColorFollowers.delete(webview);
+        visibility?.dispose();
+    });
+}
+
+/** Remember the active connection and mark every following page with its colour. */
+export function setActiveConnectionColor(connection: { color?: unknown } | null | undefined): void {
+    activeConnectionColor = parseConnectionColor(connection?.color);
+    for (const webview of connectionColorFollowers) postConnectionColor(webview);
+}
+
+function postConnectionColor(webview: vscode.Webview): void {
+    try {
+        Promise.resolve(webview.postMessage({ type: CONNECTION_COLOR_MESSAGE, color: activeConnectionColor ?? '' }))
+            .then(undefined, (err: unknown) => Logger.error('webviewUtils.postConnectionColor', err));
+    } catch (err: unknown) {
+        Logger.error('webviewUtils.postConnectionColor', err);
+    }
 }
 
 /**
@@ -85,14 +146,16 @@ export function buildHtmlDocument(options: WebviewHtmlOptions): string {
     const css = [shared ? getSharedStyles() : '', options.styles ?? ''].filter(Boolean).join('\n');
     const styleTag = css ? `\n<style>\n${css}\n</style>` : '';
     const sprite = shared ? `${getIconSprite()}\n` : '';
-    const scriptTag = options.script ? `\n<script nonce="${nonce}">\n${options.script}\n</script>` : '';
+    const script = options.script && shared ? `${CONNECTION_COLOR_SCRIPT}\n${options.script}` : options.script;
+    const scriptTag = script ? `\n<script nonce="${nonce}">\n${script}\n</script>` : '';
+    const body = connectionColorAttribute(options.connection === undefined ? { color: activeConnectionColor } : options.connection);
     return `<!DOCTYPE html>
 <html lang="${lang}">
 <head>
 <meta charset="UTF-8">${cspMeta}
 <meta name="viewport" content="width=device-width, initial-scale=1.0">${titleTag}${styleTag}
 </head>
-<body>
+<body${body}>
 ${sprite}${options.body}${scriptTag}
 </body>
 </html>`;

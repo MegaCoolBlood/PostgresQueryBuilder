@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { buildHtmlDocument } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor } from './webviewUtils';
 
 /** How the last run of a query ended; `running` while it runs. */
 export type SelectRunStatus = 'running' | 'done' | 'failed' | 'cancelled';
@@ -345,6 +345,7 @@ export class SelectHistorySearchView implements vscode.WebviewViewProvider {
         this.view = webviewView;
         webviewView.webview.options = { enableScripts: true };
         webviewView.webview.html = this.getHtml(webviewView.webview);
+        followActiveConnectionColor(webviewView);
         webviewView.webview.onDidReceiveMessage((message: { type?: string; value?: unknown }) => {
             if (message.type === 'filter') {
                 this.provider.setSearch(String(message.value ?? ''));

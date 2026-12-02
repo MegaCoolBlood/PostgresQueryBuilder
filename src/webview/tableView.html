@@ -21,7 +21,7 @@
         <div class="toolbar">
             <div class="toolbar-left">
                 <span class="table-name" id="tableName"></span>
-                <span class="connection-info" id="connectionInfo" title="Connection used for the currently displayed data"></span>
+                <span class="connection-info connection-mark" id="connectionInfo" title="Connection used for the currently displayed data"></span>
                 <span class="session-info hidden" id="sessionInfo" role="button" tabindex="0"></span>
                 <span class="row-count" id="rowCount"></span>
                 <span class="stale-hint hidden" id="staleHint" role="status" aria-live="polite" title="The query in the query bar differs from the one that produced the rows shown"><svg class="ico" aria-hidden="true"><use href="#icon-warning"/></svg>The data shows the previous query — press Run to refresh</span>
@@ -113,7 +113,7 @@
                     <span>SQL Preview</span>
                     <button class="btn btn-ghost btn-icon sql-dialog-close" id="sqlDialogClose" title="Close"><svg class="ico" aria-hidden="true"><use href="#icon-close"/></svg></button>
                 </div>
-                <div class="sql-dialog-connection" id="sqlDialogConnection"></div>
+                <div class="sql-dialog-connection connection-mark" id="sqlDialogConnection"></div>
                 <div class="sql-dialog-warning" id="sqlDialogWarning" style="display:none;"></div>
                 <textarea class="sql-dialog-content" id="sqlDialogContent" spellcheck="false" wrap="off" aria-label="Statements to execute"></textarea>
                 <div class="sql-dialog-hint">The statements can be edited before executing. They run as a single transaction.</div>

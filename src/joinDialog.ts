@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { buildBuilderSql, JoinBuilderState, JoinClause, JoinType } from './statementBuilder';
-import { getNonce, buildHtmlDocument } from './webviewUtils';
+import { getNonce, buildHtmlDocument, followActiveConnectionColor } from './webviewUtils';
 import { getDateTimePickerAssets, icon } from './webviewAssets';
 import { getErrorMessage, Logger } from './logger';
 import { formatSqlChecked } from './plpgsqlFormatter';
@@ -150,6 +150,7 @@ export function showJoinDialog(
             { viewColumn: vscode.ViewColumn.Active, preserveFocus: false },
             { enableScripts: true, retainContextWhenHidden: true }
         );
+        followActiveConnectionColor(panel);
 
         let settled = false;
 

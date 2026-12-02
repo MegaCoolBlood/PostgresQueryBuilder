@@ -367,6 +367,10 @@ body {
     background: var(--vscode-inputValidation-warningBackground, transparent);
 }
 
+body[data-connection-color] .connection-info {
+    padding-left: var(--sp-2);
+}
+
 .sql-dialog-connection {
     padding: var(--sp-2) var(--sp-4);
     font-size: var(--fs-sm);

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { ColumnMappingManager, CustomColumnMapping, MappingScope } from './columnMappingManager';
-import { buildHtmlDocument, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor, WEBVIEW_ESCAPE_HTML_JS } from './webviewUtils';
 import { icon } from './webviewAssets';
 import { getErrorMessage } from './logger';
 import { confirmBulkAction } from './bulkActionConfirmation';
@@ -35,6 +35,7 @@ export class ManageMappingsPanel {
         private readonly manager: ColumnMappingManager
     ) {
         this.panel.webview.html = this.getHtml(this.panel.webview);
+        followActiveConnectionColor(this.panel);
         this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
 
         this.panel.webview.onDidReceiveMessage(async (msg) => {

@@ -16,7 +16,7 @@ import {
     type ColumnTypeLookup,
     type VariableInput
 } from './sqlVariableValues';
-import { buildHtmlDocument } from './webviewUtils';
+import { buildHtmlDocument, followActiveConnectionColor } from './webviewUtils';
 import { getDateTimePickerAssets, icon } from './webviewAssets';
 import { Logger } from './logger';
 
@@ -179,6 +179,7 @@ export class ViewDataFromSelect {
             const names = variables.map(v => v.name);
 
             panel.webview.html = this.getModalHtml(panel.webview, sql, variables, actionLabel);
+            followActiveConnectionColor(panel);
 
             panel.webview.onDidReceiveMessage((message) => {
                 if (message.command === 'preview' || message.command === 'submit') {

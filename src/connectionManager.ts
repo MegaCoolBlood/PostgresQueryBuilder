@@ -656,7 +656,7 @@ export class ConnectionManager {
             { enableScripts: true, retainContextWhenHidden: true }
         );
 
-        panel.webview.html = this.getConnectionFormHtml(panel.webview);
+        panel.webview.html = this.getConnectionFormHtml(panel.webview, existingConfig ?? null);
 
         const prefill = existingConfig
             ? {
@@ -740,7 +740,7 @@ export class ConnectionManager {
         });
     }
 
-    private getConnectionFormHtml(webview: vscode.Webview): string {
+    private getConnectionFormHtml(webview: vscode.Webview, edited: ConnectionConfig | null): string {
         const styles = `
         body { padding: var(--sp-5); }
         h2 { margin-top: 0; font-size: var(--fs-lg); }
@@ -842,6 +842,14 @@ export class ConnectionManager {
         const script = `
         const vscode = acquireVsCodeApi();
 
+        // The page previews the colour picked for this connection.
+        function showColor() {
+            const color = document.getElementById('color').value;
+            if (color) document.body.dataset.connectionColor = color;
+            else delete document.body.dataset.connectionColor;
+        }
+        document.getElementById('color').addEventListener('change', showColor);
+
         window.addEventListener('message', event => {
             const msg = event.data;
             if (msg.type === 'prefill') {
@@ -858,6 +866,7 @@ export class ConnectionManager {
                 document.getElementById('plpgsqlCheck').checked = msg.plpgsqlCheck === true;
                 document.getElementById('connectionSql').value = msg.connectionSql || '';
                 document.getElementById('color').value = msg.color || '';
+                showColor();
                 const ai = msg.ai || {};
                 document.querySelectorAll('input[data-ai]').forEach(box => { box.checked = ai[box.dataset.ai] === true; });
                 document.getElementById('ai_confirmWrites').checked = ai.confirmWrites !== false;
@@ -906,7 +915,7 @@ export class ConnectionManager {
         document.getElementById('cancelBtn').addEventListener('click', () => {
             vscode.postMessage({ type: 'cancel' });
         });`;
-        return buildHtmlDocument({ webview, title: 'PostgreSQL Connection', styles, body, script });
+        return buildHtmlDocument({ webview, title: 'PostgreSQL Connection', styles, body, script, connection: edited });
     }
 
     async selectConnection(): Promise<void> {

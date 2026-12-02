@@ -7972,6 +7972,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 break;
             case 'connectionChanged':
                 currentConnection = msg.connectionName || '';
+                if (msg.connectionColor) document.body.dataset.connectionColor = msg.connectionColor;
+                else delete document.body.dataset.connectionColor;
                 updateConnectionDisplay();
                 break;
             case 'sessionInfo':
