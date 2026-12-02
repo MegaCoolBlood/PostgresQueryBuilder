@@ -832,6 +832,23 @@ The view keeps the newest 500 queries;
   the rows of every `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `COPY`, says
   where a run stopped or was cancelled, and how its transaction ended —
   committed, rolled back or left open.
+- **Placeholders in a script.** **Execute File** and **Execute Selection** ask
+  for the `:name`, `:'name'`, `:"name"` and `$1` placeholders of what they
+  run before the first statement, in one form for the whole run — the form of
+  **View Data**, with its *Types*, *Preview* and remembered values — and fill
+  every statement in with the same values:
+
+  ```sql
+  DELETE FROM payroll.wages_tmp WHERE month BETWEEN :von AND :bis;
+
+  -- @export excel file="exports/Wages {:von} to {:bis}" sheet=Data
+  SELECT * FROM payroll.v_wages WHERE month BETWEEN :von AND :bis;
+  ```
+
+  *Cancel* runs nothing. The `$1` of a `PREPARE` or a `CREATE FUNCTION` is
+  left alone, and a selection that is a single `SELECT` opening in the Data
+  Viewer is asked for there instead. When a filled-in statement fails, the
+  cursor goes to its start.
 - **Export instead of showing.** A comment line `-- @export …` above a query
   sends its result to a file when the query runs through *Execute File* or
   *Execute Selection*, instead of opening it in the Data Viewer:
@@ -873,6 +890,7 @@ The view keeps the newest 500 queries;
   | `{WDAY}` | the day of the week, `1` (Monday) to `7` (Sunday) |
   | `{HOUR}` / `{MIN}` / `{SEC}` | the clock, 24-hour, `00` to `23` / `59` / `59` |
   | `{MSEC}` | the milliseconds, `000` to `999` |
+  | `{:name}` | the value given for the placeholder `:name` when the file runs — see [Placeholders in a script](#sql-editor-and-sql-files) |
 
   Names may be written in any case. A clock placeholder takes an offset:
   `{YR-1}` is last year, `{MON-1}` last month (`12` in January), `{MDAY+1}`
@@ -889,6 +907,17 @@ The view keeps the newest 500 queries;
 
   A month or a year back keeps the day where the month has it and takes its
   last day otherwise: a month back from 31 March is the last day of February.
+
+  A `{:name}` is asked for together with the `:name` placeholders of the
+  statements, and also when only the file name uses it; it takes no offset.
+  A *Date* goes in as `2026-10-28`, a *Plain SQL* literal `'Q3'` without its
+  quotes, and every character a file name may not hold — `\ / : * ? " < > |`
+  — becomes `_`, so a value cannot lead into another folder:
+
+  ```sql
+  -- @export excel file="c:\Users\me\Downloads\Auswertung DEM bis {:bis}" sheet=Data header=true sqlsheet=false
+  SELECT * FROM payroll.v_dem WHERE day <= :bis;
+  ```
 
   Options you leave out are preset like the export dialog of the Data Viewer:
   your saved defaults for that format, otherwise the dialog's own. Without
