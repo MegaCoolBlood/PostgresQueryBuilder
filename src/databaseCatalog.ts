@@ -60,7 +60,7 @@ export interface DbRelation {
 /** The part of the connection manager the catalog needs. */
 export interface CatalogConnection {
     isConnected(): boolean;
-    getActiveConnectionConfig(): { schemas?: string[] } | null | undefined;
+    getActiveConnectionConfig(): { schemas?: string[]; color?: string } | null | undefined;
     queryMetadata(sql: string, params?: unknown[]): Promise<Array<Record<string, unknown>>>;
     clearMetadataCache(): void;
     /** An uncached query, for large results that should not stay in the metadata cache. */

@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 import { TableExplorerProvider } from '../tableExplorer';
 import { scanSqlText } from '../repositoryScanner';
 
-function createProvider(): any {
+function createProvider(connection: object = { getActiveConnectionConfig: () => null }): any {
     // The provider only needs a connection manager reference for construction;
     // the filter/highlight helpers under test do not touch it.
-    return new TableExplorerProvider({} as any);
+    return new TableExplorerProvider(connection as any);
 }
 
 // ===== 0.2.1: multi-term search scoring =====
@@ -181,6 +181,15 @@ test('getTreeItem marks schema and category nodes as expanded', () => {
     assert.equal(schemaItem.collapsibleState, 2);
     assert.equal(categoryItem.collapsibleState, 2);
     assert.equal(categoryItem.label, 'Views');
+});
+
+test('schema icons take the colour of the active connection', () => {
+    const iconOf = (config: object | null) =>
+        createProvider({ getActiveConnectionConfig: () => config }).getTreeItem({ type: 'schema', schema: 'public' }).iconPath;
+    assert.equal(iconOf({ name: 'prod', color: 'red' }).color.id, 'charts.red');
+    assert.equal(iconOf({ name: 'dev' }).color, undefined);
+    assert.equal(iconOf({ name: 'edited', color: 'magenta' }).color, undefined);
+    assert.equal(iconOf(null).color, undefined);
 });
 
 // ===== 4.0.0: reveal support and the comparison with the repository =====

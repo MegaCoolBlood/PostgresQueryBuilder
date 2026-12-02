@@ -17,6 +17,7 @@ import {
     buildSslOptions,
     connectionConfigFromForm,
     connectionFingerprint,
+    connectionThemeColor,
     customApplicationName,
     decideStoredPassword,
     effectiveSslMode,
@@ -786,18 +787,30 @@ test('openClientFor runs the connection SQL of the connection it opens', async (
     assert.deepEqual(sessions.clients[0].queries, [{ sql: 'SET ROLE checker', params: undefined }]);
 });
 
-test('connectionConfigFromForm stores the connection SQL trimmed, nothing when it is blank', () => {
-    const config = connectionConfigFromForm({ ...formMessage, connectionSql: '\n SET ROLE admin; \n' });
+test('connectionConfigFromForm stores the connection SQL trimmed and a known colour, nothing otherwise', () => {
+    const config = connectionConfigFromForm({ ...formMessage, connectionSql: '\n SET ROLE admin; \n', color: 'Red' });
     assert.equal(config.connectionSql, 'SET ROLE admin;');
-    const blank = connectionConfigFromForm({ ...formMessage, connectionSql: '   ' });
+    assert.equal(config.color, 'red');
+    const blank = connectionConfigFromForm({ ...formMessage, connectionSql: '   ', color: '' });
     assert.equal('connectionSql' in blank, false);
+    assert.equal('color' in blank, false);
+    assert.equal('color' in connectionConfigFromForm({ ...formMessage, color: 'magenta' }), false);
 });
 
-test('the connection form has a connection SQL field, prefilled and posted', () => {
+test('the connection form has a connection SQL field and a colour choice, prefilled and posted', () => {
     const cm = createManager(fakePoolFactory().factory);
     const html: string = (cm as any).getConnectionFormHtml({ cspSource: 'vscode-webview:' });
     assert.match(html, /<label for="connectionSql">Connection SQL \(optional\)<\/label>\s*<textarea id="connectionSql"/);
     assert.match(html, /Runs at the start of every database session of this connection/);
+    assert.match(html, /<select id="color">\s*<option value="">None<\/option>\s*<option value="red">Red<\/option>[\s\S]*<option value="purple">Purple<\/option>\s*<\/select>/);
     assert.match(html, /document\.getElementById\('connectionSql'\)\.value = msg\.connectionSql \|\| '';/);
-    assert.match(html, /type: 'connect', ai, connectionSql,/);
+    assert.match(html, /document\.getElementById\('color'\)\.value = msg\.color \|\| '';/);
+    assert.match(html, /type: 'connect', ai, connectionSql, color,/);
+});
+
+test('a connection colour becomes the theme chart colour of that name; anything else has none', () => {
+    assert.equal(connectionThemeColor({ color: 'Green' })?.id, 'charts.green');
+    for (const config of [{}, { color: 'magenta' }, null, undefined]) {
+        assert.equal(connectionThemeColor(config), undefined, JSON.stringify(config));
+    }
 });

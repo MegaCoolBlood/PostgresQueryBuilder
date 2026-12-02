@@ -12,6 +12,7 @@ import { COMMIT_MODE_LABELS, COMMIT_MODES, parseCommitMode } from './dbSession';
 import { buildHtmlDocument } from './webviewUtils';
 import { icon } from './webviewAssets';
 import { AI_ACCESS_HEADING, AI_CAPABILITIES, AI_CAPABILITY_HINTS, AI_CAPABILITY_LABELS, CONFIRM_WRITES_LABEL } from './mcpPermissions';
+import { CONNECTION_COLORS, CONNECTION_COLOR_LABELS, ConnectionColor, connectionThemeColorId, parseConnectionColor } from './connectionColors';
 
 const dnsLookup = promisify(dns.lookup);
 
@@ -90,12 +91,24 @@ export interface ConnectionConfig {
     ai?: AiAccess;
     /** SQL run at the start of every database session of this connection (`SET ROLE …`, `SET search_path …`). */
     connectionSql?: string;
+    /** The colour the extension marks this connection with; missing means none. */
+    color?: ConnectionColor;
 }
 
 /** The connection SQL of a connection, trimmed; undefined when there is none. */
 export function connectionSqlOf(config: Pick<ConnectionConfig, 'connectionSql'> | null | undefined): string | undefined {
     const sql = typeof config?.connectionSql === 'string' ? config.connectionSql.trim() : '';
     return sql === '' ? undefined : sql;
+}
+
+/**
+ * The theme colour native UI (status bar, tree, terminal) draws a connection
+ * with, or undefined when it has none. A hand-edited setting that names no
+ * offered colour counts as none.
+ */
+export function connectionThemeColor(config: { color?: unknown } | null | undefined): vscode.ThemeColor | undefined {
+    const color = parseConnectionColor(config?.color);
+    return color ? new vscode.ThemeColor(connectionThemeColorId(color)) : undefined;
 }
 
 /** The part of a client the connection SQL needs. */
@@ -194,6 +207,7 @@ export interface ConnectionFormMessage {
     /** The AI access checkboxes, keyed like {@link AiAccess}. */
     ai?: Record<string, unknown>;
     connectionSql?: string;
+    color?: string;
 }
 
 /** The connection the connection form describes; optional fields left empty are not stored. */
@@ -233,6 +247,10 @@ export function connectionConfigFromForm(msg: ConnectionFormMessage): Connection
     const connectionSql = connectionSqlOf(msg);
     if (connectionSql !== undefined) {
         config.connectionSql = connectionSql;
+    }
+    const color = parseConnectionColor(msg.color);
+    if (color) {
+        config.color = color;
     }
     return config;
 }
@@ -651,6 +669,7 @@ export class ConnectionManager {
                 commitMode: parseCommitMode(existingConfig.commitMode),
                 plpgsqlCheck: existingConfig.plpgsqlCheck === true,
                 connectionSql: existingConfig.connectionSql ?? '',
+                color: parseConnectionColor(existingConfig.color) ?? '',
                 title: `Edit: ${existingConfig.name}`
             }
             : {
@@ -659,6 +678,7 @@ export class ConnectionManager {
                 commitMode: 'auto' as CommitMode,
                 plpgsqlCheck: false,
                 connectionSql: '',
+                color: '',
                 title: 'New Connection'
             };
 
@@ -797,6 +817,14 @@ export class ConnectionManager {
             <textarea id="connectionSql" rows="4" spellcheck="false" placeholder="SET ROLE app_admin;&#10;SET search_path TO app, public;"></textarea>
             <div class="hint">Runs at the start of every database session of this connection, including the psql console. If it fails, the session is refused.</div>
         </div>
+        <div class="form-group">
+            <label for="color">Color</label>
+            <select id="color">
+                <option value="">None</option>
+                ${CONNECTION_COLORS.map((color) => `<option value="${color}">${CONNECTION_COLOR_LABELS[color]}</option>`).join('\n                ')}
+            </select>
+            <div class="hint">Marks the status bar, the views, the dialogs and the psql console while this connection is active.</div>
+        </div>
         <h3>${AI_ACCESS_HEADING}</h3>
         <p class="hint">What AI assistants such as GitHub Copilot may do with this connection through the extension's MCP server. Nothing is allowed until you tick it.</p>
         ${AI_CAPABILITIES.map((capability) => `<div class="form-group">
@@ -829,6 +857,7 @@ export class ConnectionManager {
                 if (msg.commitMode) document.getElementById('commitMode').value = msg.commitMode;
                 document.getElementById('plpgsqlCheck').checked = msg.plpgsqlCheck === true;
                 document.getElementById('connectionSql').value = msg.connectionSql || '';
+                document.getElementById('color').value = msg.color || '';
                 const ai = msg.ai || {};
                 document.querySelectorAll('input[data-ai]').forEach(box => { box.checked = ai[box.dataset.ai] === true; });
                 document.getElementById('ai_confirmWrites').checked = ai.confirmWrites !== false;
@@ -855,6 +884,7 @@ export class ConnectionManager {
             const commitMode = document.getElementById('commitMode').value;
             const plpgsqlCheck = document.getElementById('plpgsqlCheck').checked;
             const connectionSql = document.getElementById('connectionSql').value;
+            const color = document.getElementById('color').value;
             const ai = { confirmWrites: document.getElementById('ai_confirmWrites').checked };
             document.querySelectorAll('input[data-ai]').forEach(box => { ai[box.dataset.ai] = box.checked; });
 
@@ -867,7 +897,7 @@ export class ConnectionManager {
 
             document.getElementById('error').style.display = 'none';
             vscode.postMessage({
-                type: 'connect', ai, connectionSql,
+                type: 'connect', ai, connectionSql, color,
                 name, host, port: parseInt(port, 10), database, user, password, schemas, sslMode, caFile, applicationName,
                 commitMode, plpgsqlCheck
             });
@@ -893,12 +923,19 @@ export class ConnectionManager {
             return;
         }
 
+        // The colour is named rather than shown: a quick pick drops the colour of a ThemeIcon
+        // (microsoft/vscode#185356).
         const items: vscode.QuickPickItem[] = [
-            ...savedConnections.map(c => ({
-                label: c.name,
-                description: `${c.host}:${c.port}/${c.database}`,
-                detail: `User: ${c.user}` + (c.schemas?.length ? ` | Schemas: ${c.schemas.join(', ')}` : '')
-            })),
+            ...savedConnections.map(c => {
+                const color = parseConnectionColor(c.color);
+                return {
+                    label: c.name,
+                    description: `${c.host}:${c.port}/${c.database}`,
+                    detail: `User: ${c.user}`
+                        + (c.schemas?.length ? ` | Schemas: ${c.schemas.join(', ')}` : '')
+                        + (color ? ` | Color: ${CONNECTION_COLOR_LABELS[color]}` : '')
+                };
+            }),
             { label: '$(add) New Connection', description: 'Create a new connection' },
             { label: '$(edit) Edit Connection', description: 'Edit an existing connection' },
             { label: '$(trash) Delete Connection', description: 'Remove a saved connection' }

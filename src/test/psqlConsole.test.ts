@@ -413,7 +413,7 @@ async function openWithStubs(state: FakeConnection, host: PsqlHost) {
     }
 }
 
-const withConnectionSql: ConnectionConfig = { ...config, connectionSql: '  SET ROLE admin;  ' };
+const withConnectionSql: ConnectionConfig = { ...config, connectionSql: '  SET ROLE admin;  ', color: 'red' };
 
 test('PsqlConsole applies the connection SQL through a private psqlrc that is removed when the console closes', async () => {
     const host = fakeHost('linux', { PATH: '/usr/bin' }, ['/usr/bin/psql', '/home/alice/.psqlrc']);

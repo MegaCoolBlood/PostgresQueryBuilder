@@ -168,6 +168,14 @@ test('the objectKinds setting decides which categories appear', async () => {
     assert.deepEqual(await tree(provider), ['billing', '  Domains', '    amount']);
 });
 
+test('schema icons take the colour of the active connection', () => {
+    const { connection } = createConnection();
+    const settings: NavigatorSettings = { objectKinds: [...NAVIGATOR_KINDS], showExtensionObjects: false };
+    const provider = new ObjectNavigatorProvider({ ...connection, getActiveConnectionConfig: () => ({ color: 'blue' }) }, () => settings);
+    const icon = provider.getTreeItem({ type: 'schema', schema: 'app', definitions: [] }).iconPath as { color?: { id: string } };
+    assert.equal(icon.color?.id, 'charts.blue');
+});
+
 // ===== filter =====
 
 test('the Search filter keeps the matching objects, expands them and gives them ids of their own', async () => {

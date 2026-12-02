@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as os from 'os';
-import { ConnectionManager } from './connectionManager';
+import { ConnectionManager, connectionThemeColor } from './connectionManager';
 import { TableExplorerProvider } from './tableExplorer';
 import { TableWebViewManager } from './tableWebView';
 import { SqlEditorManager } from './sqlEditor';
@@ -785,6 +785,9 @@ export function activate(context: vscode.ExtensionContext) {
         connectionManager.onConnectionChanged(() => {
             updateStatusBar();
             tableExplorer.refresh();
+            const activeConfig = connectionManager.getActiveConnectionConfig();
+            treeView.description = activeConfig?.name;
+            objectsTreeView.description = activeConfig?.name;
         });
 
         outputChannel.appendLine('[activate] done');
@@ -801,10 +804,12 @@ export function activate(context: vscode.ExtensionContext) {
             const config = connectionManager.getActiveConnectionConfig();
             statusBarItem.text = `$(database) ${config?.name || 'PostgreSQL'}`;
             statusBarItem.tooltip = `Connected to ${config?.host}:${config?.port}/${config?.database}`;
+            statusBarItem.color = connectionThemeColor(config);
             statusBarItem.backgroundColor = undefined;
         } else {
             statusBarItem.text = '$(database) Disconnected';
             statusBarItem.tooltip = 'Click to select a PostgreSQL connection';
+            statusBarItem.color = undefined;
             statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
         }
     }

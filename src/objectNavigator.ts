@@ -21,6 +21,7 @@ import {
     type UnmarkedObjects
 } from './repositoryComparison';
 import { differenceLines, statusHint, statusUri } from './objectDecorations';
+import { connectionThemeColor } from './connectionManager';
 import { docSummary } from './docComments';
 import { Logger, getErrorMessage } from './logger';
 import {
@@ -484,7 +485,7 @@ export class ObjectNavigatorProvider implements vscode.TreeDataProvider<Navigato
         if (element.type === 'schema') {
             const item = new vscode.TreeItem({ label: element.schema, highlights: filterHighlights(element.schema, this.filterTerms) }, this.expandedState());
             item.id = `${prefix}/schema/${element.schema}`;
-            item.iconPath = new vscode.ThemeIcon('symbol-namespace');
+            item.iconPath = new vscode.ThemeIcon('symbol-namespace', connectionThemeColor(this.connection.getActiveConnectionConfig()));
             item.contextValue = element.status === 'repoOnly' ? 'objectSchema.repoOnly' : 'objectSchema';
             this.decorate(item, item.id, element.status, [`Schema ${element.schema}`]);
             return item;
