@@ -91,7 +91,7 @@ under the category **PostgreSQL Query Booster**.
 | SSL | yes | *Verify certificate and host name* (default for new connections), *Require SSL, do not verify the certificate*, *Prefer SSL, fall back to unencrypted*, or *Disable SSL* |
 | CA certificate file | no | PEM file with the CA certificate(s) used to verify the server; the system's trusted certificates when empty |
 | Application name | no | The `application_name` the server shows for this connection in `pg_stat_activity` and its logs; `PostgreSQL Query Booster` when empty |
-| Commit behaviour of new sessions | yes | *Auto-commit* (default), *Manual commit* or *Commit per run* — how the database sessions of this connection commit until you choose otherwise in the *PostgreSQL Messages* panel; see [Commit behaviour](#commit-behaviour) |
+| Commit behaviour of new sessions | yes | *Auto-commit* (default), *Commit per statement*, *Manual commit* or *Commit per run* — how the database sessions of this connection commit until you choose otherwise in the *PostgreSQL Messages* panel; see [Commit behaviour](#commit-behaviour) |
 | Check SQL files with plpgsql_check in this database | no | Offer this connection for [plpgsql_check](#plpgsql_check); only kept when the database has the extension |
 | Connection SQL | no | SQL run at the start of every database session of this connection, the psql console included — `SET ROLE`, `SET search_path`, `set_config(…)`; see below |
 | Color | no | *Red*, *Orange*, *Yellow*, *Green*, *Blue* or *Purple*: marks everything that works on this connection while it is active; see below |
@@ -768,8 +768,27 @@ The view keeps the newest 500 queries;
   | Mode | What happens |
   |------|--------------|
   | *Auto-commit* | Every statement is committed as soon as it has run, unless the script opens a transaction itself with `BEGIN`. |
+  | *Commit per statement* | Like *Auto-commit*, and **Execute Selection** also runs a selection of several statements one after the other instead of sending it as one query — which PostgreSQL would run as one transaction. The run stops at the first error; the statements before it stay committed. Meant for scripts with `CREATE INDEX CONCURRENTLY`, `VACUUM` and the like. |
   | *Manual commit* | **Execute File** and **Execute Selection** open a transaction before their first statement, and *Save* in a Data Viewer of the session saves into it. Nothing is permanent until you press **Commit** in the panel or run `COMMIT`; **Rollback** undoes it. |
   | *Commit per run* | Each **Execute File** and **Execute Selection** is one transaction: committed when every statement succeeded, rolled back when one fails or the run is cancelled. The log says which. A transaction you opened yourself before the run is joined and left to you. |
+
+  A script like this one therefore runs in every mode:
+
+  ```sql
+  SET ROLE TO admin;
+  CREATE INDEX CONCURRENTLY orders_customer_idx ON orders (customer_id, created_at);
+  DROP INDEX CONCURRENTLY orders_old_idx;
+  ```
+
+  In any mode, a selection of several statements of which one cannot run in a
+  transaction block runs statement by statement. Before such a statement would
+  land in a transaction anyway — one the session has open, or one an earlier
+  statement opens in *Manual commit* or *Commit per run* — the run asks
+  first, naming the statement and its line: **Run per Statement** runs this
+  run as in *Commit per statement*; with a transaction already open,
+  **Commit and Run per Statement** or **Roll Back and Run per Statement** ends
+  it first (a failed transaction can only be rolled back). The session keeps
+  its mode, and *Cancel* runs nothing.
 
   While the session has an open transaction, the panel says *Uncommitted
   changes* and offers **Commit** and **Rollback**; after a failed statement it
