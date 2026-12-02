@@ -11,7 +11,9 @@ import {
     extractDefinedNames,
     selectStatementForEditing,
     selectStatementRange,
-    queryVariableNames
+    queryVariableNames,
+    queryBarVariableNames,
+    queryPlaceholderNames
 } from '../selectStatementExtractor';
 
 // ===== maskSql =====
@@ -146,6 +148,32 @@ test('queryVariableNames treats the colon of an array slice as a slice, not a pl
     assert.deepEqual(queryVariableNames('SELECT a[:n], b[ 2 : m ][:k] FROM t'), []);
     assert.deepEqual(queryVariableNames('SELECT * FROM t WHERE a && ARRAY[:x, :y] AND b = array [ :z ]'), [':x', ':y', ':z']);
     assert.deepEqual(queryVariableNames('SELECT ARRAY[:x][1:n] FROM t WHERE c = :after'), [':x', ':after']);
+});
+
+test('the Data Viewer asks only for explicit placeholders, View Data in the editor for variables as well', () => {
+    const sql = `SELECT l.lbe_id FROM bos_leistungsbelege l
+WHERE l.lbe_min_tag > CURRENT_DATE - INTERVAL '3 months' AND l.lbe_ts < localtimestamp AND l.lbe_mit_id = v_mit
+  AND l.lbe_bis <= :bis AND l.lbe_von >= :'von' AND l.lbe_x = :"x" AND l.lbe_y = $1 AND l.lbe_z = :BIS AND l.lbe_u = current_user`;
+    assert.deepEqual(queryBarVariableNames(sql), [':bis', `:'von'`, ':"x"', '$1']);
+    assert.deepEqual(queryPlaceholderNames(sql), [':bis', `:'von'`, ':"x"', '$1']);
+    const editor = queryVariableNames(sql);
+    for (const name of ['CURRENT_DATE', 'localtimestamp', 'v_mit', 'current_user', ':bis']) {
+        assert.ok(editor.includes(name), name);
+    }
+});
+
+test('queryBarVariableNames finds nothing to ask in a query that only compares with CURRENT_DATE', () => {
+    const sql = `SELECT l.lbe_id AS eoa_id,
+  format('CALL p(%L, %L, TRUE, pi_mit_id => %L);', l.lbe_min_tag, l.lbe_max_tag, mit.mit_id) AS rueckrechnung
+FROM bos_leistungsbelege l
+JOIN bos_mitarbeiter mit ON mit.mit_id = l.lbe_mit_id
+WHERE l.lbe_modifiziert IN ('O', 'U', 'I')
+  AND l.lbe_min_tag > CURRENT_DATE - INTERVAL '3 months'
+  AND ((SELECT string_agg(m.mel_typ || ': ' || left(COALESCE(m.mel_text, ''), 200), ' | ' ORDER BY m.mel_lfdnr)
+        FROM bos_meldungen m WHERE m.mel_lbe_id = l.lbe_id))::TEXT ILIKE '%Personalleistungsart%'
+ORDER BY l.lbe_id`;
+    assert.deepEqual(queryBarVariableNames(sql), []);
+    assert.deepEqual(queryVariableNames(sql), ['CURRENT_DATE']);
 });
 
 test('extractDefinedNames covers a CTE declared as MATERIALIZED', () => {

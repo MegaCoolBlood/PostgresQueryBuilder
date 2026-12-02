@@ -695,12 +695,30 @@ export function queryVariableNames(sql: string): string[] {
 }
 
 /**
- * The variables a Run of the Data Viewer's query bar asks values for: those
- * of {@link queryVariableNames} except built-in values such as `current_user`,
- * which are plain SQL there.
+ * The distinct explicit placeholders of `sql` in order of first appearance:
+ * `:name`, `:'name'`, `:"name"` and `$1`. Unlike {@link queryVariableNames}
+ * no identifier is guessed to be a variable, so `CURRENT_DATE` or a PL/pgSQL
+ * variable stays plain SQL.
+ */
+export function queryPlaceholderNames(sql: string): string[] {
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const occ of findVariableTokens(sql)) {
+        if (!/^[:$]/.test(occ.name) || seen.has(occ.key)) continue;
+        seen.add(occ.key);
+        names.push(occ.name);
+    }
+    return names;
+}
+
+/**
+ * The variables a Run of the Data Viewer's query bar asks values for — on a
+ * query opened from a bookmark, the Select History or a script as well as one
+ * typed there: only its explicit placeholders ({@link queryPlaceholderNames}).
+ * Guessing PL/pgSQL variables is left to View Data in the editor.
  */
 export function queryBarVariableNames(sql: string): string[] {
-    return queryVariableNames(sql).filter(name => !BUILTIN_VALUE_KEYWORDS.has(name.toLowerCase()));
+    return queryPlaceholderNames(sql);
 }
 
 /**

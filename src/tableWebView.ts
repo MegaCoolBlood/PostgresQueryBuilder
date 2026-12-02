@@ -893,10 +893,12 @@ export class TableWebViewManager {
     }
 
     /**
-     * Run asks here first (`prepareRun`): a query with placeholders or
-     * variables (`:name`, `$1`, PL/pgSQL variables) gets their values from the
-     * user, the query bar keeps the placeholders. Answered with `runPrepared`
-     * carrying the SQL to run, or `cancelled` when the values were not given.
+     * Run asks here first (`prepareRun`): a query with placeholders (`:name`,
+     * `:'name'`, `:"name"`, `$1`) gets their values from the user, the query
+     * bar keeps the placeholders. Nothing else is taken for a variable here —
+     * `CURRENT_DATE` or a PL/pgSQL name is plain SQL. Answered with
+     * `runPrepared` carrying the SQL to run, or `cancelled` when the values
+     * were not given.
      */
     private async handlePrepareRun(ctx: MessageContext): Promise<void> {
         const { session, message } = ctx;
