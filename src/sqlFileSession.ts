@@ -28,6 +28,7 @@ import {
     exportPlaceholders,
     exportSettingsFor,
     exportTargetErrors,
+    fileVariableNames,
     planExportInstructions,
     resolveExportTarget,
     type ExportFormat,
@@ -37,6 +38,8 @@ import {
     type PlannedStatement,
     type QueryExporter
 } from './exportInstructions';
+import { queryPlaceholderNames } from './selectStatementExtractor';
+import { substituteTypedVariables, variableValueText, type VariableAnswers } from './sqlVariableValues';
 
 /** How an open SQL file holds its session. */
 const FILE_HOLDER = 'file';
@@ -235,6 +238,79 @@ interface RunSetup {
     mode?: CommitMode;
     end?: 'commit' | 'rollback';
 }
+
+/** Whether the `$1` of `sql` are its own parameters — of a PREPARE or CREATE FUNCTION / PROCEDURE — and no placeholders to ask for. */
+function ownsPositionalParameters(sql: string): boolean {
+    return /^\s*(?:prepare|create\s+(?:or\s+replace\s+)?(?:function|procedure))\b/i.test(codeMask(sql));
+}
+
+/** A `:name` placeholder as `{:name}` of `file=` names it, in lower case: `:'bis'` and `:"bis"` are `:bis`. */
+function fileVariableKey(name: string): string {
+    return `:${name.slice(1).replace(/^(['"])(.*)\1$/, '$2')}`.toLowerCase();
+}
+
+/**
+ * The placeholders a run of `statements` asks values for, each once, in the
+ * order they first appear: the `:name`, `:'name'`, `:"name"` and `$1` of the
+ * statements — not the `$1` of a PREPARE or CREATE FUNCTION, its own
+ * parameters — and then each `{:name}` of a `file=` that no statement holds.
+ */
+export function runPlaceholderNames(statements: ReadonlyArray<{ sql: string; instruction?: ExportInstruction }>): string[] {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const { sql } of statements) {
+        const ownParameters = ownsPositionalParameters(sql);
+        for (const name of queryPlaceholderNames(sql)) {
+            if ((ownParameters && name.startsWith('$')) || seen.has(name.toLowerCase())) continue;
+            seen.add(name.toLowerCase());
+            names.push(name);
+        }
+    }
+    const inFileNames = new Set(names.filter((name) => name.startsWith(':')).map(fileVariableKey));
+    for (const { instruction } of statements) {
+        for (const name of fileVariableNames(instruction?.file ?? '')) {
+            if (inFileNames.has(name.toLowerCase())) continue;
+            inFileNames.add(name.toLowerCase());
+            names.push(name);
+        }
+    }
+    return names;
+}
+
+/** `sql` with the entered values in place of its placeholders; the `$1` of a PREPARE or CREATE FUNCTION stay. */
+export function fillRunPlaceholders(sql: string, answers: VariableAnswers): string {
+    const inputs = ownsPositionalParameters(sql)
+        ? Object.fromEntries(Object.entries(answers.inputs).filter(([name]) => !name.startsWith('$')))
+        : answers.inputs;
+    return substituteTypedVariables(sql, inputs, { thousandSeparator: answers.thousandSeparator }).sql;
+}
+
+/** The values of the `{:name}` of `file=`, by `:name` in lower case; the first of `:bis` and `:'bis'` counts. */
+export function fileNameVariables(answers: VariableAnswers): Record<string, string> {
+    const values: Record<string, string> = {};
+    for (const [name, input] of Object.entries(answers.inputs)) {
+        if (!name.startsWith(':')) continue;
+        const key = fileVariableKey(name);
+        if (!(key in values)) values[key] = variableValueText(input, { thousandSeparator: answers.thousandSeparator });
+    }
+    return values;
+}
+
+/** The selection `target` with the statements whose placeholders were filled in replaced; undefined when none was. */
+function filledTarget(target: StatementTarget, statements: ReadonlyArray<PlannedStatement>): string | undefined {
+    let sql = target.sql;
+    let changed = false;
+    for (let i = statements.length - 1; i >= 0; i--) {
+        const statement = statements[i];
+        if (statement.sql === undefined) continue;
+        changed = true;
+        sql = sql.slice(0, statement.start - target.start) + statement.sql + sql.slice(statement.end - target.start);
+    }
+    return changed ? sql : undefined;
+}
+
+/** Asks the values of `names` for a run, with `sql` in the preview; undefined when the user cancels. */
+export type RunVariablePrompt = (sql: string, names: readonly string[], actionLabel: string) => Promise<VariableAnswers | undefined>;
 
 /**
  * True for a statement whose result is rows to look at — a `SELECT`, `VALUES`
@@ -642,6 +718,8 @@ export class SqlFileSessions implements vscode.Disposable {
     /** Sessions held by an open SQL file: session key → document URI. */
     private readonly held = new Map<string, string>();
     private readonly subscriptions: vscode.Disposable[] = [];
+    /** Asks the values of the placeholders of a run; without it they reach the server as written. */
+    private variablePrompt?: RunVariablePrompt;
 
     constructor(
         private readonly sessions: DbSessionManager,
@@ -665,6 +743,51 @@ export class SqlFileSessions implements vscode.Disposable {
         const session = this.sessions.acquire(ref, FILE_HOLDER);
         this.held.set(ref.key, document.uri.toString());
         return { ref, session };
+    }
+
+    /** How Execute File and Execute Selection ask the values of `:name` and `$1`, once per run. */
+    setVariablePrompt(prompt: RunVariablePrompt): void {
+        this.variablePrompt = prompt;
+    }
+
+    /**
+     * Ask once for the values of every placeholder of a run — the `:name` and
+     * `$1` of its statements and the `{:name}` of the `file=` of its exports —
+     * and fill them in: the statements as they run, with `sql` set on those
+     * that took a value, and the values for the file names. Null when the
+     * user cancels.
+     */
+    private async askRunPlaceholders(
+        document: vscode.TextDocument,
+        text: string,
+        statements: ReadonlyArray<PlannedStatement>
+    ): Promise<{ statements: PlannedStatement[]; fileVariables: Record<string, string> } | null> {
+        const runs = statements.map((statement) => ({ sql: text.slice(statement.start, statement.end), instruction: statement.instruction }));
+        const names = runPlaceholderNames(runs);
+        if (names.length === 0 || !this.variablePrompt) {
+            return { statements: [...statements], fileVariables: {} };
+        }
+        // The preview of the form shows the statements that take a value, under their instruction.
+        const asking = new Set(names.map((name) => name.toLowerCase()));
+        const lines = text.split(/\r?\n/);
+        const preview = runs
+            .filter((run) => runPlaceholderNames([run]).some((name) => asking.has(name.toLowerCase())))
+            .map((run) => {
+                const sql = /;\s*$/.test(run.sql) ? run.sql : `${run.sql};`;
+                return run.instruction ? `${(lines[run.instruction.line] ?? '').trim()}\n${sql}` : sql;
+            })
+            .join('\n\n');
+        const answers = await this.variablePrompt(preview, names, 'Execute');
+        if (!answers) {
+            return null;
+        }
+        return {
+            statements: statements.map((statement, index) => {
+                const sql = fillRunPlaceholders(runs[index].sql, answers);
+                return sql === runs[index].sql ? statement : { ...statement, sql };
+            }),
+            fileVariables: fileNameVariables(answers)
+        };
     }
 
     /**
@@ -698,9 +821,19 @@ export class SqlFileSessions implements vscode.Disposable {
         if (!await this.connectionManager.ensureConnected()) {
             return;
         }
+        // A single query that opens as it is in the Data Viewer is asked for its placeholders there.
+        const single = splitStatements(target.sql);
+        const viewerAsks = !!this.openQueryView && single.length === 1 && isResultQuery(single[0])
+            && !plan.statements.some((statement) => statement.instruction);
+        const filled = viewerAsks
+            ? { statements: plan.statements, fileVariables: {} }
+            : await this.askRunPlaceholders(document, text, plan.statements);
+        if (!filled) {
+            return;
+        }
         const { ref, session } = this.acquire(document);
-        const sqls = plan.statements.map((statement) => text.slice(statement.start, statement.end));
-        const setup = await this.checkTransactionBlocks(document, ref, session, plan.statements, sqls, 'Execute Selection');
+        const sqls = filled.statements.map((statement) => statement.sql ?? text.slice(statement.start, statement.end));
+        const setup = await this.checkTransactionBlocks(document, ref, session, filled.statements, sqls, 'Execute Selection');
         if (!setup) {
             return;
         }
@@ -711,20 +844,22 @@ export class SqlFileSessions implements vscode.Disposable {
         await session.withCommitMode(setup.mode, () =>
             // A selection holding an export instruction runs statement by
             // statement, like Execute File, so each query can go where it is told.
-            plan.statements.some((statement) => statement.instruction) || selectionRunsStepwise(session.commitMode, sqls)
-                ? this.runStepwise(editor, plan.statements, 'Execute Selection')
-                : this.executeWhole(editor, target, ref, session));
+            filled.statements.some((statement) => statement.instruction) || selectionRunsStepwise(session.commitMode, sqls)
+                ? this.runStepwise(editor, filled.statements, 'Execute Selection', filled.fileVariables)
+                : this.executeWhole(editor, target, ref, session, filledTarget(target, filled.statements)));
     }
 
     /**
      * Execute Selection of `target` as one query, or in the Data Viewer when it
-     * is a single query returning rows.
+     * is a single query returning rows; `runSql` is what runs instead when
+     * values went into its placeholders.
      */
     private async executeWhole(
         editor: vscode.TextEditor,
         target: StatementTarget,
         ref: DbSessionRef,
-        session: DbSession
+        session: DbSession,
+        runSql?: string
     ): Promise<void> {
         const statements = splitStatements(target.sql);
         const opensViewer = !!this.openQueryView && statements.length === 1 && isResultQuery(statements[0]);
@@ -758,7 +893,7 @@ export class SqlFileSessions implements vscode.Disposable {
                     const runner = new CancellableRun((pid) => this.cancelBackend(pid));
                     token.onCancellationRequested(() => runner.cancel());
                     const elapsed = new ElapsedProgress(progress, this.clock);
-                    return runner.run(session, target.sql, notices).finally(() => elapsed.dispose());
+                    return runner.run(session, runSql ?? target.sql, notices).finally(() => elapsed.dispose());
                 }
             );
         } catch (err: unknown) {
@@ -767,7 +902,7 @@ export class SqlFileSessions implements vscode.Disposable {
                 vscode.window.showInformationMessage('Execute Selection was cancelled before it started; nothing ran.');
             } else {
                 this.messages.finish(ref, entry, 'failed', clock.now() - statementStarted);
-                this.reportFailure(editor, target, ref, err);
+                this.reportFailure(editor, target, ref, err, { filled: runSql !== undefined });
             }
             if (ownsTransaction) await this.endRunTransaction(ref, session, false);
             return;
@@ -776,7 +911,7 @@ export class SqlFileSessions implements vscode.Disposable {
         this.messages.finish(ref, entry, 'done', clock.now() - statementStarted, statementResult(results));
         if (ownsTransaction) await this.endRunTransaction(ref, session, true);
 
-        this.recordModifyHistory(target.sql);
+        this.recordModifyHistory(runSql ?? target.sql);
         let message = summarizeExecution(results, Date.now() - started);
         if (notices.count > 0) {
             message += this.noticesText(ref, notices.count);
@@ -814,9 +949,13 @@ export class SqlFileSessions implements vscode.Disposable {
         if (!await this.connectionManager.ensureConnected()) {
             return;
         }
+        const filled = await this.askRunPlaceholders(document, text, plan.statements);
+        if (!filled) {
+            return;
+        }
         const { ref, session } = this.acquire(document);
-        const sqls = plan.statements.map((statement) => text.slice(statement.start, statement.end));
-        const setup = await this.checkTransactionBlocks(document, ref, session, plan.statements, sqls, 'Execute File');
+        const sqls = filled.statements.map((statement) => statement.sql ?? text.slice(statement.start, statement.end));
+        const setup = await this.checkTransactionBlocks(document, ref, session, filled.statements, sqls, 'Execute File');
         if (!setup) {
             return;
         }
@@ -824,7 +963,7 @@ export class SqlFileSessions implements vscode.Disposable {
         if (setup.end && !await this.endTransaction(ref, session, setup.end, 'the open transaction before the run')) {
             return;
         }
-        await session.withCommitMode(setup.mode, () => this.runStepwise(editor, plan.statements, 'Execute File'));
+        await session.withCommitMode(setup.mode, () => this.runStepwise(editor, filled.statements, 'Execute File', filled.fileVariables));
     }
 
     /**
@@ -928,12 +1067,15 @@ export class SqlFileSessions implements vscode.Disposable {
      * Viewer on that session, and the run goes on only once its first page has
      * loaded; a query under an `-- @export` instruction is written to a file
      * instead. The run stops at the first statement that fails and at a Cancel
-     * — in its notification or in a dialog of an export.
+     * — in its notification or in a dialog of an export. A statement runs as
+     * its `sql` when values went into its placeholders, and `fileVariables`
+     * fill the `{:name}` of the files it exports to.
      */
     private async runStepwise(
         editor: vscode.TextEditor,
         statements: ReadonlyArray<PlannedStatement>,
-        command: 'Execute File' | 'Execute Selection'
+        command: 'Execute File' | 'Execute Selection',
+        fileVariables: Readonly<Record<string, string>> = {}
     ): Promise<void> {
         const document = editor.document;
         const text = document.getText();
@@ -972,7 +1114,7 @@ export class SqlFileSessions implements vscode.Disposable {
                         }
                         elapsed.report(`statement ${index + 1} of ${total}`, 100 / total);
                         const statement = statements[index];
-                        const sql = text.slice(statement.start, statement.end);
+                        const sql = statement.sql ?? text.slice(statement.start, statement.end);
                         const statementStarted = clock.now();
                         const entry = this.logStatementStart(ref, document, statement, statementStarted);
                         // The panel comes into view once per run, with the first statement, without
@@ -998,7 +1140,7 @@ export class SqlFileSessions implements vscode.Disposable {
                                 if (statement.instruction) {
                                     const line = document.positionAt(statement.start).line;
                                     const outcome = await this.exportQuery(statement.instruction, sql, line, document, ref, session, runner, notices,
-                                        (message) => elapsed.report(`statement ${index + 1} of ${total} · ${message}`));
+                                        (message) => elapsed.report(`statement ${index + 1} of ${total} · ${message}`), fileVariables);
                                     if (outcome.status === 'cancelled') {
                                         return { reason: 'cancelled', index };
                                     }
@@ -1105,7 +1247,8 @@ export class SqlFileSessions implements vscode.Disposable {
             stop.error,
             {
                 prefix: `${command} stopped at statement ${stop.index + 1} of ${total} (line ${line})${failedIn}; ${before}`,
-                revealStatement: true
+                revealStatement: true,
+                filled: failed.sql !== undefined
             }
         );
         await close({ reason: 'failed', index: stop.index, line });
@@ -1117,7 +1260,8 @@ export class SqlFileSessions implements vscode.Disposable {
      * export dialog of the Data Viewer chooses format, file and options first;
      * without `file=` a save dialog asks for the target, and an existing file
      * is only overwritten after asking. Every Cancel cancels the run. How far
-     * the export has come is told to `report`, as one line of text.
+     * the export has come is told to `report`, as one line of text;
+     * `fileVariables` fill the `{:name}` of `file=`.
      */
     private async exportQuery(
         instruction: ExportInstruction,
@@ -1128,13 +1272,14 @@ export class SqlFileSessions implements vscode.Disposable {
         session: DbSession,
         runner: CancellableRun,
         notices: NoticeCount,
-        report: (message: string) => void = () => undefined
+        report: (message: string) => void = () => undefined,
+        fileVariables: Readonly<Record<string, string>> = {}
     ): Promise<{ status: 'exported'; query: ExportedQuery } | { status: 'cancelled' } | { status: 'failed'; error: unknown }> {
         const exporter = this.exporter;
         if (!exporter) {
             return { status: 'failed', error: new Error('Exporting is not available.') };
         }
-        const values = exportPlaceholders(new Date(), document.fileName);
+        const values = { ...exportPlaceholders(new Date(), document.fileName), variables: fileVariables };
         const folder = this.documentFolder(document);
         const fallbackFolder = folder ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
 
@@ -1377,12 +1522,15 @@ export class SqlFileSessions implements vscode.Disposable {
         target: StatementTarget,
         ref: DbSessionRef,
         err: unknown,
-        options: { prefix?: string; revealStatement?: boolean } = {}
+        options: { prefix?: string; revealStatement?: boolean; filled?: boolean } = {}
     ): void {
         this.logServerError(ref, ref.label, err);
         // A syntax error points at its position: put the cursor there, or at
-        // the start of the failed statement of a file.
-        const offset = errorOffset(err, target.start, target.sql.length) ?? (options.revealStatement ? target.start : null);
+        // the start of the failed statement of a file. Once values went into
+        // the placeholders, the position is one in the filled-in text, not in
+        // the document, so the statement's start is shown instead.
+        const position = options.filled ? null : errorOffset(err, target.start, target.sql.length);
+        const offset = position ?? (options.revealStatement || options.filled ? target.start : null);
         if (offset !== null && !editor.document.isClosed) {
             const position = editor.document.positionAt(offset);
             editor.selection = new vscode.Selection(position, position);

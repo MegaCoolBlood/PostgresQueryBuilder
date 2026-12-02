@@ -17,6 +17,7 @@ import {
     readSubmittedInputs,
     substituteTypedVariables,
     untypedArrayLiteral,
+    variableValueText,
     type ColumnTypeLookup
 } from '../sqlVariableValues';
 
@@ -30,6 +31,19 @@ function spanOf(sql: string, token: string, nth = 0): { start: number; end: numb
 }
 
 // ===== formatVariableValue =====
+
+test('variableValueText writes an entered value as a file name shows it', () => {
+    assert.equal(variableValueText({ value: '28.10.2026', kind: 'date' }), '2026-10-28');
+    assert.equal(variableValueText({ value: '1 234,5', kind: 'number' }, { thousandSeparator: ' ' }), '1234.5');
+    assert.equal(variableValueText({ value: 'yes', kind: 'boolean' }), 'true');
+    assert.equal(variableValueText({ value: '', kind: 'null' }), 'NULL');
+    assert.equal(variableValueText({ value: 'a, b\n', kind: 'list' }), 'a,b');
+    assert.equal(variableValueText({ value: 'a\nb', kind: 'list' }), 'a,b');
+    assert.equal(variableValueText({ value: "'O''Reilly'", kind: 'sql' }), "O'Reilly", 'a Plain SQL literal loses its quotes');
+    assert.equal(variableValueText({ value: 'CURRENT_DATE', kind: 'sql' }), 'CURRENT_DATE');
+    assert.equal(variableValueText({ value: 'Q3 ', kind: 'string' }), 'Q3 ', 'a string as typed');
+    assert.equal(variableValueText({ value: 'soon', kind: 'date' }), 'soon', 'what is no date stays as typed');
+});
 
 test('formatVariableValue inserts Plain SQL verbatim', () => {
     assert.deepEqual(formatVariableValue("'a' || x", 'sql'), { sql: "'a' || x" });

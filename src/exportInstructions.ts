@@ -279,6 +279,8 @@ export interface PlannedStatement {
     start: number;
     end: number;
     instruction?: ExportInstruction;
+    /** The SQL to run when it differs from the text between `start` and `end`: with the values of its placeholders filled in. */
+    sql?: string;
 }
 
 /**

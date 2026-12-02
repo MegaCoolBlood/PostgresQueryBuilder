@@ -27,6 +27,9 @@ import {
     messageLogRefFor,
     elapsedText,
     ElapsedProgress,
+    runPlaceholderNames,
+    fillRunPlaceholders,
+    fileNameVariables,
     type QueryViewLoad
 } from '../sqlFileSession';
 import { MESSAGES_PANEL_NAME, formatSessionMessage } from '../sessionMessages';
@@ -1235,6 +1238,141 @@ test('Execute Selection over several statements with an instruction runs them on
 
     assert.deepEqual(clients[0].queries, [DO_BLOCK, ...ORDERS_EXPORT], 'not as one batch');
     assert.equal(exporter.written.length, 1);
+});
+
+// ===== :name placeholders of a run =====
+
+test('runPlaceholderNames asks each placeholder of a run once, then the {:name} only a file name holds', () => {
+    const names = runPlaceholderNames([
+        { sql: 'PREPARE p(int) AS SELECT * FROM t WHERE id = $1 AND day < :bis' },
+        { sql: "SELECT * FROM t WHERE day BETWEEN :'von' AND :BIS AND kind = :von" },
+        { sql: 'SELECT $1, CURRENT_DATE, x::date', instruction: { file: 'out {:Von} {:stand} {:stand} {date}.csv' } as any }
+    ]);
+    assert.deepEqual(names, [':bis', ":'von'", ':von', '$1', ':stand'],
+        'the $1 of PREPARE is its own; :\'von\' already names {:Von}; a keyword or cast is no placeholder');
+});
+
+test('fillRunPlaceholders leaves the $1 of PREPARE and the values of the file names lose their quotes', () => {
+    const answers = {
+        inputs: {
+            ':bis': { value: '2026-10-28', kind: 'date' as const },
+            '$1': { value: '7', kind: 'number' as const },
+            ":'Von'": { value: "'Q3/4'", kind: 'sql' as const }
+        },
+        thousandSeparator: ' '
+    };
+    assert.equal(fillRunPlaceholders('PREPARE p(int) AS SELECT * FROM t WHERE id = $1 AND day < :bis', answers),
+        "PREPARE p(int) AS SELECT * FROM t WHERE id = $1 AND day < DATE '2026-10-28'");
+    assert.equal(fillRunPlaceholders('SELECT $1, :bis', answers), "SELECT 7, DATE '2026-10-28'");
+    assert.deepEqual(fileNameVariables(answers), { ':bis': '2026-10-28', ':von': 'Q3/4' });
+});
+
+const BIS_ANSWERS = { inputs: { ':bis': { value: '2026-10-28', kind: 'date' as const } }, thousandSeparator: ' ' };
+
+/** Answers the form of a run with `answers` and records what it was asked. */
+function answerPlaceholders(fileSessions: SqlFileSessions, answers: any) {
+    const asked: Array<{ sql: string; names: readonly string[]; label: string }> = [];
+    fileSessions.setVariablePrompt(async (sql, names, label) => {
+        asked.push({ sql, names, label });
+        return answers;
+    });
+    return asked;
+}
+
+test('Execute File asks the placeholders of all its statements once and uses the values in the file name', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const exporter = fakeExporter();
+    const filledOrders = `${ORDERS} WHERE day < DATE '2026-10-28'`;
+    const { fileSessions, events } = exportingSessions(exporter, exportAnswers(filledOrders, ORDERS_RESULT));
+    t.after(() => fileSessions.dispose());
+    const asked = answerPlaceholders(fileSessions, BIS_ANSWERS);
+    const text = [
+        'UPDATE orders SET done = true WHERE day < :bis;',
+        '-- @export csv file="exports/orders {:bis} {:Bis}.csv"',
+        `${ORDERS} WHERE day < :bis;`
+    ].join('\n');
+    const { editor, dir } = savedFile(t, createEditor(text, 0));
+
+    await fileSessions.executeFile(editor as any);
+
+    assert.deepEqual(asked, [{
+        sql: `UPDATE orders SET done = true WHERE day < :bis;\n\n-- @export csv file="exports/orders {:bis} {:Bis}.csv"\n${ORDERS} WHERE day < :bis;`,
+        names: [':bis'],
+        label: 'Execute'
+    }]);
+    assert.equal(events[0], "run:UPDATE orders SET done = true WHERE day < DATE '2026-10-28'");
+    assert.ok(events.includes(`run:DECLARE pqb_export NO SCROLL CURSOR FOR\n${filledOrders}\n`), 'the export runs with the value');
+    assert.equal(exporter.written[0].options.filePath, path.join(dir, 'exports', 'orders 2026-10-28 2026-10-28.csv'));
+});
+
+test('a {:name} that only the file name holds is asked as well, and made fit for a file name', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const exporter = fakeExporter();
+    const { fileSessions } = exportingSessions(exporter);
+    t.after(() => fileSessions.dispose());
+    const asked = answerPlaceholders(fileSessions, { inputs: { ':stand': { value: 'Q3/4: final', kind: 'string' } }, thousandSeparator: ' ' });
+    const text = `-- @export csv file="Auswertung {:stand}.csv"\n${ORDERS};`;
+    const { editor, dir } = savedFile(t, selecting(text, ORDERS));
+
+    await fileSessions.execute(editor as any);
+
+    assert.deepEqual(asked.map((a) => a.names), [[':stand']]);
+    assert.equal(exporter.written[0].options.filePath, path.join(dir, 'Auswertung Q3_4_ final.csv'));
+});
+
+test('Cancel in the form of the placeholders runs nothing', async (t) => {
+    const { fileSessions, clients, channel } = createFileSessions();
+    t.after(() => fileSessions.dispose());
+    const asked = answerPlaceholders(fileSessions, undefined);
+    const text = 'UPDATE orders SET done = true WHERE day < :bis;\nDELETE FROM tmp WHERE day < :bis;';
+
+    await fileSessions.executeFile(createEditor(text, 0) as any);
+    await fileSessions.execute(selecting(text, text) as any);
+
+    assert.equal(asked.length, 2);
+    assert.equal(clients.length, 0);
+    assert.deepEqual(channel.runsStarted, [], 'no run started in the log');
+});
+
+test('a selection of several statements runs as one batch with the same value in each', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const { fileSessions, clients } = createFileSessions();
+    t.after(() => fileSessions.dispose());
+    answerPlaceholders(fileSessions, BIS_ANSWERS);
+    const text = 'SELECT 0;\nUPDATE orders SET done = true WHERE day < :bis;\nDELETE FROM tmp WHERE day < :bis;';
+
+    await fileSessions.execute(selecting(text, text.slice(text.indexOf('UPDATE'))) as any);
+
+    assert.deepEqual(clients[0].queries,
+        ["UPDATE orders SET done = true WHERE day < DATE '2026-10-28';\nDELETE FROM tmp WHERE day < DATE '2026-10-28';"]);
+});
+
+test('a failed statement with values filled in puts the cursor on its start, not on the error position', async (t) => {
+    recordWindowCalls(t, 'showErrorMessage');
+    const { fileSessions } = createFileSessions({
+        onQuery: () => { throw Object.assign(new Error('syntax error'), { position: '40' }); }
+    });
+    t.after(() => fileSessions.dispose());
+    answerPlaceholders(fileSessions, BIS_ANSWERS);
+    const text = 'SELECT 0;\nUPDATE orders SET done = true WHERE day < :bis;';
+    const editor = selecting(text, text.slice(text.indexOf('UPDATE')));
+
+    await fileSessions.execute(editor as any);
+
+    assert.equal((editor.selection as any).active.offset, text.indexOf('UPDATE'), 'position 40 is one in the filled-in text');
+    assert.equal(editor.revealed.length, 1);
+});
+
+test('a single SELECT shown in the Data Viewer is not asked for by the run: the Data Viewer asks', async (t) => {
+    const { fileSessions, opened } = createFileSessions();
+    t.after(() => fileSessions.dispose());
+    const asked = answerPlaceholders(fileSessions, BIS_ANSWERS);
+    const select = `${ORDERS} WHERE day < :bis`;
+
+    await fileSessions.execute(selecting(`${select};`, select) as any);
+
+    assert.equal(asked.length, 0);
+    assert.equal(opened[0].sql, select);
 });
 
 test('the notification of Execute File tells how far an export has come', async (t) => {

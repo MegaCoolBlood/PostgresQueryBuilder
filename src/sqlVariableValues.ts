@@ -45,6 +45,12 @@ export interface VariableInput {
     listKind?: ListElementKind;
 }
 
+/** What the variables form was given, by variable name, and the thousand separator its numbers are read with. */
+export interface VariableAnswers {
+    inputs: Record<string, VariableInput>;
+    thousandSeparator: string;
+}
+
 /**
  * How a list is wrapped: `parens` adds `( … )`, `bare` emits just the items
  * because the variable already sits alone inside parentheses (`IN (:ids)`),
@@ -544,6 +550,32 @@ export function guessVariableKinds(sql: string, lookup: ColumnTypeLookup): Map<s
 }
 
 // ===== Substitution =====
+
+/**
+ * An entered value as text, for a file name: a date as `2026-10-28`, a
+ * timestamp as `2026-10-28 13:59:00`, a number as SQL writes it, a list with
+ * commas between its items, NULL as `NULL`, a *Plain SQL* string literal
+ * without its quotes; anything that cannot be read as its type as typed.
+ */
+export function variableValueText(input: VariableInput, options: { thousandSeparator?: string } = {}): string {
+    const text = String(input.value ?? '').trim();
+    switch (input.kind) {
+        case 'number': return parseNumberInput(text, options.thousandSeparator) ?? text;
+        case 'date': return parseDateInput(text) ?? text;
+        case 'timestamp': return parseTimestampInput(text) ?? text;
+        case 'boolean': {
+            const b = parseBooleanInput(text);
+            return b === null ? text : String(b);
+        }
+        case 'null': return 'NULL';
+        case 'list': return parseListInput(text).join(',');
+        case 'sql': {
+            const literal = /^'((?:[^']|'')*)'$/.exec(text);
+            return literal ? literal[1].replace(/''/g, "'") : text;
+        }
+        default: return String(input.value ?? '');
+    }
+}
 
 export interface SubstitutionResult {
     sql: string;

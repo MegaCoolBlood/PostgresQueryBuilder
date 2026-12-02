@@ -519,6 +519,9 @@ export function activate(context: vscode.ExtensionContext) {
         // Run in a Data Viewer asks the values of the query's placeholders with the View Data form.
         tableWebViewManager.setVariableValuePrompt((sql, variables) =>
             viewDataFromSelect.askForVariableValues(sql, { variables, actionLabel: 'Run' }));
+        // Execute File and Execute Selection ask all placeholders of a run at once, with the same form.
+        sqlFileSessions.setVariablePrompt((sql, names, actionLabel) =>
+            viewDataFromSelect.askForVariableInputs(sql, names, actionLabel));
 
         statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
         statusBarItem.command = 'postgresQueryBuilder.selectConnection';
