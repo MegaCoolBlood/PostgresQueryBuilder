@@ -18,7 +18,8 @@ import {
     statementStartedMessage,
     transactionMessage,
     type SessionMessage,
-    type SessionMessageSink
+    type SessionMessageSink,
+    type StatementResult
 } from './sessionMessages';
 import {
     EXPORT_FILE_EXTENSIONS,
@@ -353,6 +354,79 @@ export function summarizeExecution(results: ReadonlyArray<ExecutionResult>, ms: 
     return `${results.length} statements completed in ${time}: ${parts.join(', ')}.`;
 }
 
+/** Commands whose zero rows mean that nothing matched, which may well be a mistake. */
+const MATCHING_COMMANDS = new Set(['UPDATE', 'DELETE', 'MERGE']);
+
+/**
+ * What one query did, from what `pg` reports, for its line in the log:
+ * `UPDATE 42 rows`, `CREATE`, `DO, UPDATE 3 rows`. An UPDATE, DELETE or
+ * MERGE that matched no row makes it a warning. Undefined when nothing was
+ * reported.
+ */
+export function statementResult(results: ReadonlyArray<ExecutionResult>): StatementResult | undefined {
+    const parts: string[] = [];
+    let unmatched = 0;
+    for (const result of results) {
+        const command = (result.command ?? '').toUpperCase();
+        if (!command) continue;
+        const count = ROW_COUNT_COMMANDS.has(command) && typeof result.rowCount === 'number' ? result.rowCount : null;
+        parts.push(count === null ? command : `${command} ${rowsText(count)}`);
+        if (count === 0 && MATCHING_COMMANDS.has(command)) unmatched++;
+    }
+    if (parts.length === 0) return undefined;
+    if (unmatched === 0) return { text: parts.join(', ') };
+    const note = parts.length === 1 ? 'no row matched'
+        : `${unmatched === 1 ? 'one statement' : `${unmatched} statements`} matched no row`;
+    return { text: `${parts.join(', ')} — ${note}`, warning: true };
+}
+
+/** Commands whose rows a run adds up for its closing line in the log. */
+const CHANGING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE', 'COPY']);
+
+/** How a run of statements went, for {@link runSummaryText}. */
+export interface RunOutcome {
+    command: 'Execute File' | 'Execute Selection';
+    total: number;
+    ms: number;
+    /** What every statement that ran reported. */
+    results: ReadonlyArray<ExecutionResult>;
+    stop?: { reason: 'failed'; index: number; line: number } | { reason: 'cancelled'; index: number };
+    /** How the transaction of the run ended, if it had one: `committed`, `the transaction is left open`. */
+    ending?: string;
+}
+
+/**
+ * The closing line of a run in the log: `Execute File ran all 5 statements in
+ * 1.2 s: INSERT 10 rows, UPDATE 42 rows, DELETE 0 rows; committed.`, or where
+ * it stopped. The rows are added up per command that changes data.
+ */
+export function runSummaryText(run: RunOutcome): string {
+    const time = durationText(run.ms);
+    const { stop } = run;
+    const head = !stop
+        ? `${run.command} ran ${run.total === 1 ? 'the statement' : `all ${run.total} statements`} in ${time}`
+        : stop.reason === 'failed'
+            ? `${run.command} stopped at statement ${stop.index + 1} of ${run.total} (line ${stop.line}) after ${time}`
+            : `${run.command} was cancelled after ${time}, with ${stop.index} of ${run.total} statements run`;
+    const rows = new Map<string, number>();
+    for (const result of run.results) {
+        const command = (result.command ?? '').toUpperCase();
+        if (CHANGING_COMMANDS.has(command) && typeof result.rowCount === 'number') {
+            rows.set(command, (rows.get(command) ?? 0) + result.rowCount);
+        }
+    }
+    const counts = [...rows].map(([command, count]) => `${command} ${rowsText(count)}`).join(', ');
+    return `${head}${counts ? `: ${counts}` : ''}${run.ending ? `; ${run.ending}` : ''}.`;
+}
+
+/** What a run leaves behind when it did not end the transaction of its session itself. */
+function openTransactionText(session: DbSession): string | undefined {
+    const state = session.transactionState;
+    if (state === 'open') return 'the transaction is left open';
+    if (state === 'failed') return 'the failed transaction is left open';
+    return undefined;
+}
+
 /** A query of a run that went to a file instead of the Data Viewer. */
 export interface ExportedQuery {
     rows: number;
@@ -669,6 +743,9 @@ export class SqlFileSessions implements vscode.Disposable {
 
         const notices: NoticeCount = { count: 0 };
         const started = Date.now();
+        const clock = this.clock ?? systemClock;
+        const statementStarted = clock.now();
+        const entry = this.logStatementStart(ref, editor.document, { start: target.start, end: target.start + target.sql.length }, statementStarted);
         let outcome: QueryResult | QueryResult[];
         try {
             outcome = await vscode.window.withProgress(
@@ -686,17 +763,21 @@ export class SqlFileSessions implements vscode.Disposable {
             );
         } catch (err: unknown) {
             if (err instanceof CancelledBeforeStart) {
+                this.messages.finish(ref, entry, 'cancelled', clock.now() - statementStarted);
                 vscode.window.showInformationMessage('Execute Selection was cancelled before it started; nothing ran.');
             } else {
+                this.messages.finish(ref, entry, 'failed', clock.now() - statementStarted);
                 this.reportFailure(editor, target, ref, err);
             }
             if (ownsTransaction) await this.endRunTransaction(ref, session, false);
             return;
         }
+        const results = Array.isArray(outcome) ? outcome : [outcome];
+        this.messages.finish(ref, entry, 'done', clock.now() - statementStarted, statementResult(results));
         if (ownsTransaction) await this.endRunTransaction(ref, session, true);
 
         this.recordModifyHistory(target.sql);
-        let message = summarizeExecution(Array.isArray(outcome) ? outcome : [outcome], Date.now() - started);
+        let message = summarizeExecution(results, Date.now() - started);
         if (notices.count > 0) {
             message += this.noticesText(ref, notices.count);
         }
@@ -864,6 +945,8 @@ export class SqlFileSessions implements vscode.Disposable {
         type Stop = { reason: 'failed'; index: number; error: unknown; inViewer: boolean } | { reason: 'cancelled'; index: number };
         let opened = 0;
         const exported: ExportedQuery[] = [];
+        /** What the statements that ran reported, for the closing line of the log. */
+        const ran: ExecutionResult[] = [];
         const ownsTransaction = this.ownsRunTransaction(session);
 
         const stop = await vscode.window.withProgress(
@@ -899,6 +982,7 @@ export class SqlFileSessions implements vscode.Disposable {
                         }
                         // Anything that escapes below counts as a failure of the statement.
                         let status: 'done' | 'failed' | 'cancelled' = 'failed';
+                        let result: StatementResult | undefined;
                         try {
                             const statementStop = await (async (): Promise<Stop | null> => {
                                 // Manual commit and commit per run: an export and a query of the
@@ -922,6 +1006,7 @@ export class SqlFileSessions implements vscode.Disposable {
                                         return { reason: 'failed', index, error: outcome.error, inViewer: false };
                                     }
                                     exported.push(outcome.query);
+                                    result = { text: `${rowsText(outcome.query.rows)} exported` };
                                     return null;
                                 }
 
@@ -946,11 +1031,15 @@ export class SqlFileSessions implements vscode.Disposable {
                                     if (load.status === 'failed') {
                                         return { reason: 'failed', index, error: new Error(load.error), inViewer: true };
                                     }
+                                    result = { text: 'shown in the Data Viewer' };
                                     return null;
                                 }
 
                                 try {
-                                    await runner.run(session, sql, notices);
+                                    const outcome = await runner.run(session, sql, notices);
+                                    const results = Array.isArray(outcome) ? outcome : [outcome];
+                                    ran.push(...results);
+                                    result = statementResult(results);
                                 } catch (err: unknown) {
                                     // A statement stopped by Cancel fails with "canceling
                                     // statement due to user request"; that is no error.
@@ -967,7 +1056,7 @@ export class SqlFileSessions implements vscode.Disposable {
                                 return statementStop;
                             }
                         } finally {
-                            this.messages.finish(ref, entry, status, clock.now() - statementStarted);
+                            this.messages.finish(ref, entry, status, clock.now() - statementStarted, status === 'done' ? result : undefined);
                         }
                     }
                     return null;
@@ -977,13 +1066,20 @@ export class SqlFileSessions implements vscode.Disposable {
             }
         );
 
+        const ms = Date.now() - started;
+        // The transaction of the run ends first, so the closing line of the log can say how.
+        const close = async (outcome: RunOutcome['stop']): Promise<void> => {
+            const ending = ownsTransaction ? await this.endRunTransaction(ref, session, !outcome) : undefined;
+            const text = runSummaryText({ command, total, ms, results: ran, stop: outcome, ending: ending ?? openTransactionText(session) });
+            this.messages.append(ref, { ...transactionMessage(ref.label, text), ...(outcome ? { tone: 'warning' as const } : {}) });
+        };
         const noticeText = notices.count > 0 ? this.noticesText(ref, notices.count) : '';
         if (exported.length > 1) {
             this.messages.reveal(ref);
         }
         if (!stop) {
-            if (ownsTransaction) await this.endRunTransaction(ref, session, true);
-            vscode.window.showInformationMessage(summarizeFileRun(label, total, opened, Date.now() - started, exported) + noticeText);
+            await close(undefined);
+            vscode.window.showInformationMessage(summarizeFileRun(label, total, opened, ms, exported) + noticeText);
             return;
         }
         const rolledBack = ownsTransaction ? ' Its transaction was rolled back, so none of them took effect.' : '';
@@ -991,7 +1087,7 @@ export class SqlFileSessions implements vscode.Disposable {
             vscode.window.showInformationMessage(
                 `${command} was cancelled after ${stop.index} of ${total} statements; the rest did not run.${rolledBack}${noticeText}`
             );
-            if (ownsTransaction) await this.endRunTransaction(ref, session, false);
+            await close(stop);
             return;
         }
         const failed = statements[stop.index];
@@ -1012,7 +1108,7 @@ export class SqlFileSessions implements vscode.Disposable {
                 revealStatement: true
             }
         );
-        if (ownsTransaction) await this.endRunTransaction(ref, session, false);
+        await close({ reason: 'failed', index: stop.index, line });
     }
 
     /**
@@ -1333,7 +1429,8 @@ export class SqlFileSessions implements vscode.Disposable {
 
     /**
      * End the transaction of a run in `run` mode: COMMIT when every statement
-     * succeeded, ROLLBACK otherwise; the log of the session says which.
+     * succeeded, ROLLBACK otherwise; the log of the session says which. What
+     * happened, for the closing line of the run: `committed`, `rolled back`.
      */
     private async endRunTransaction(ref: DbSessionRef, session: DbSession, succeeded: boolean): Promise<string | undefined> {
         const state = session.transactionState;
