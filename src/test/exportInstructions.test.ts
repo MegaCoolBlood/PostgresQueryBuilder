@@ -12,6 +12,8 @@ import {
     exportPlaceholders,
     exportSettingsFor,
     exportTargetErrors,
+    fileNameValue,
+    fileVariableNames,
     fillExportPlaceholders,
     shiftClock,
     parseExportInstruction,
@@ -244,7 +246,43 @@ test('a wrong offset or an offset on a fixed placeholder is refused with its rea
     assert.match((fill('{YR*2}', now) as any).error, /an offset is \+ or -/);
     assert.match((fill('{date-1}', now) as any).error, /^\{date-1\}: only the clock placeholders .* take an offset\.$/);
     assert.match((fill('{file+1}', now) as any).error, /only the clock placeholders/);
-    assert.match((fill('{month}', now) as any).error, /\{month\} is no placeholder; file= knows \{date\}, \{time\}, \{file\}, \{YEAR\}, \{YR\}, .*\{MSEC\}\./);
+    assert.match((fill('{month}', now) as any).error, /\{month\} is no placeholder; file= knows \{date\}, \{time\}, \{file\}, \{YEAR\}, \{YR\}, .*\{MSEC\}, and \{:name\} for a value asked when the file runs\./);
+});
+
+// ===== {:name}: a value asked when the file runs =====
+
+test('a {:name} takes the value asked for :name, in any case, fit for a file name', () => {
+    const values = { ...VALUES, variables: { ':bis': '2026-12-31', ':kunde': 'Müller/Meier: "A|B"?' } };
+    assert.deepEqual(fillExportPlaceholders('Auswertung DEM bis {:bis}', values), { text: 'Auswertung DEM bis 2026-12-31' });
+    assert.deepEqual(fillExportPlaceholders('{:BIS}_{:Kunde}_{date}', values), { text: '2026-12-31_Müller_Meier_ _A_B___2026-10-26' });
+    assert.deepEqual(fillExportPlaceholders('o_{:von}', values), { error: '{:von} has no value.' });
+    assert.deepEqual(
+        resolveExportTarget('C:\\Downloads\\Auswertung DEM bis {:bis}', 'excel', 'C:\\work', values, path.win32),
+        { path: 'C:\\Downloads\\Auswertung DEM bis 2026-12-31.xlsx' }
+    );
+});
+
+test('before the values are asked a {:name} is checked and kept, so a wrong one is reported before anything runs', () => {
+    assert.deepEqual(fillExportPlaceholders('o_{:bis}_{YEAR}', VALUES), { text: 'o_{:bis}_2026' });
+    assert.match((fillExportPlaceholders('o_{:bis-1}', VALUES) as any).error, /^\{:bis-1\}: only the clock placeholders .* take an offset\.$/);
+    assert.match((fillExportPlaceholders('o_{:1st}', VALUES) as any).error, /^\{:1st\} is no placeholder; a value asked when the file runs is written \{:name\}/);
+    assert.deepEqual(
+        exportTargetErrors([{ start: 0, end: 1, instruction: { line: 2, format: 'csv', file: 'o_{:bis}', dialog: false, options: {} } as any }], 'C:\\work', VALUES),
+        []
+    );
+});
+
+test('a value cannot lead the file into another folder', () => {
+    assert.equal(fileNameValue('a\\b/c:d*e?f"g<h>i|j\u0001k\tl'), 'a_b_c_d_e_f_g_h_i_j_k_l');
+    assert.equal(fileNameValue('..'), '__');
+    assert.equal(fileNameValue('.'), '_');
+    assert.equal(fileNameValue('v1.2'), 'v1.2');
+    assert.equal(fileNameValue(''), '');
+});
+
+test('the {:name} placeholders of file= are listed once each, in order', () => {
+    assert.deepEqual(fileVariableNames('{:von}_{date}_{:bis}_{:VON}_{:1x}_{ :y}'), [':von', ':bis']);
+    assert.deepEqual(fileVariableNames('o_{date}'), []);
 });
 
 test('file= with clock placeholders names its file before anything runs', () => {

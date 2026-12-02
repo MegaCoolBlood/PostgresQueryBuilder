@@ -13,6 +13,7 @@ import {
     exportInstructionCompletions,
     exportInstructionHover,
     exportInstructionProblems,
+    fileVariablesOf,
     formatExportInstruction,
     instructionChoiceProblem,
     instructionEdit,
@@ -335,6 +336,15 @@ test('file= offers the placeholders, also in the middle of a name', () => {
 test('nothing is suggested inside a quoted value', () => {
     assert.equal(labels('-- @export excel sheet="Open ', ' '), null);
     assert.deepEqual(labels('-- @export excel sheet="Open orders" ', ' '), ['dialog', 'file=', 'header=', 'sqlsheet=']);
+});
+
+test('a quoted file= offers its placeholders on { or when asked, but not on a blank', () => {
+    const open = exportInstructionCompletions('-- @export excel file="Report DEM bis {d', '{');
+    assert.equal(open?.from, '-- @export excel file="Report DEM bis '.length);
+    assert.ok(open?.items.some((i) => i.label === '{date}'));
+    assert.equal(exportInstructionCompletions('-- @export excel file="Report ')?.from, '-- @export excel file="Report '.length);
+    assert.equal(labels('-- @export excel file="Report ', ' '), null);
+    assert.equal(labels("-- @export excel FILE='o_{", '{')?.includes('{YEAR}'), true);
 });
 
 // ===== explanations =====
@@ -698,5 +708,41 @@ test('the help of the dialog reads the clock each time it is asked', () => {
 
 test('Add Export Instruction gives the dialog the help with placeholders', () => {
     const source = fs.readFileSync(path.join(ROOT, 'src', 'exportInstructionAssist.ts'), 'utf8');
-    assert.match(source, /purpose: 'instruction',[\s\S]{0,300}fileAssist: instructionFileAssist\(documentFolder, document\.fileName\)/);
+    assert.match(source, /purpose: 'instruction',[\s\S]{0,300}fileAssist: instructionFileAssist\(documentFolder, document\.fileName, undefined, fileVariablesOf\(target\.sql\)\)/);
+});
+
+// ===== {:name} in file= =====
+
+test('the :name placeholders of a query are offered as {:name}, quoted ones by their plain name and $1 not at all', () => {
+    assert.deepEqual(fileVariablesOf("SELECT * FROM t WHERE d <= :bis AND k = :'Kunde' AND x = $1 AND y = :\"kunde\" AND d >= :BIS"), [':bis', ':Kunde']);
+    assert.deepEqual(fileVariablesOf('SELECT CURRENT_DATE, a::text FROM t'), [], 'a keyword or a cast is no placeholder');
+});
+
+test('file= in a SQL file and in the dialog offers {:name} for the placeholders of the query, without an example', () => {
+    const inFile = exportInstructionCompletions('-- @export excel file="Report {', '{', [':bis']);
+    const item = inFile?.items.find((i) => i.label === '{:bis}');
+    assert.deepEqual(item && [item.insertText, item.detail], ['{:bis}', 'The value asked for :bis when the file runs.']);
+    assert.equal(inFile?.from, '-- @export excel file="Report '.length);
+    assert.equal(exportInstructionCompletions('-- @export csv file=', '=')?.items.some((i) => i.label.startsWith('{:')), false, 'none without placeholders');
+    const inDialog = placeholderFieldCompletions('', 0, JANUARY, [':bis']);
+    assert.deepEqual(inDialog.items.map((i) => i.label), inFile?.items.map((i) => i.label));
+    assert.equal(inDialog.items.find((i) => i.label === '{:bis}')?.example, undefined, 'its value is asked when the file runs');
+});
+
+test('the preview keeps a {:name} in the path and says it is asked when the file runs', () => {
+    assert.deepEqual(
+        instructionTargetPreview('Auswertung bis {:bis} {date}', 'C:\\Downloads', 'excel', 'C:\\work', JANUARY, path.win32),
+        { path: 'C:\\Downloads\\Auswertung bis {:bis} 2027-01-14.xlsx', asks: ['{:bis}'] }
+    );
+    assert.deepEqual(instructionTargetPreview('o_{date}', 'C:\\work', 'csv', 'C:\\work', JANUARY, path.win32), { path: 'C:\\work\\o_2027-01-14.csv' });
+    assert.match((instructionTargetPreview('o_{:bis-1}', 'C:\\work', 'csv', 'C:\\work', JANUARY, path.win32) as any).error, /only the clock placeholders/);
+});
+
+test('the explanation of file= and the check of a file know {:name}', () => {
+    const line = '-- @export csv file=o_{:bis}';
+    assert.match(exportInstructionHover(line, line.indexOf('file=') + 1)?.markdown ?? '', /`\{:name\}` is the value asked for the placeholder `:name` when the file runs/);
+    const text = '-- @export csv file=o_{:bis}\nSELECT * FROM t WHERE d <= :bis;\n-- @export csv file=o_{:1}\nSELECT 2;';
+    const problems = exportInstructionProblems(text, 'C:\\work', 'C:\\work\\payroll.sql');
+    assert.deepEqual(problems.map((p) => p.line), [2]);
+    assert.match(problems[0].message, /^\{:1\} is no placeholder; a value asked when the file runs is written \{:name\}/);
 });

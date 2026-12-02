@@ -7,6 +7,7 @@ import {
     EXPORT_PLACEHOLDER_NAMES,
     exportPlaceholders,
     exportTargetErrors,
+    fileVariableNames,
     fillExportPlaceholders,
     findInstructionLines,
     parseExportInstruction,
@@ -25,6 +26,7 @@ import {
     type PlaceholderSuggestion
 } from './exportInstructions';
 import { codeMask, isResultQuery, statementRanges } from './sqlFileSession';
+import { queryPlaceholderNames } from './selectStatementExtractor';
 import { getErrorMessage, Logger } from './logger';
 
 /** The formats in the order they are offered. */
@@ -136,6 +138,33 @@ export const PLACEHOLDER_DOCS: Readonly<Record<string, string>> = {
     SEC: 'The second, 00 to 59.',
     MSEC: 'The millisecond, 000 to 999.'
 };
+
+/** How a `{:name}` works, for the explanation of `file=`. */
+export const VARIABLE_PLACEHOLDER_DOC = '`{:name}` is the value asked for the placeholder `:name` when the file runs — '
+    + 'the same value the query gets, or asked for the file name alone when the query has no `:name`. A date is written '
+    + 'as 2026-10-28, a list with commas, and `\\ / : * ? " < > |` become `_`.';
+
+/** The `{:name}` suggestion for the placeholder `name` (`:bis`) of a query. */
+function variableCompletion(name: string, sortText: string): AssistCompletion {
+    return { label: `{${name}}`, insertText: `{${name}}`, kind: 'placeholder', detail: `The value asked for ${name} when the file runs.`, sortText };
+}
+
+/**
+ * The `:name` placeholders of `sql` as `file=` names them: `:'name'` and
+ * `:"name"` are `:name` there, and `$1` cannot be named in a file name.
+ */
+export function fileVariablesOf(sql: string): string[] {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const name of queryPlaceholderNames(sql)) {
+        if (!name.startsWith(':')) continue;
+        const plain = `:${name.slice(1).replace(/^(['"])(.*)\1$/, '$2')}`;
+        if (seen.has(plain.toLowerCase())) continue;
+        seen.add(plain.toLowerCase());
+        names.push(plain);
+    }
+    return names;
+}
 
 /** A value as an instruction writes it: in double quotes when it holds a blank or a quote. */
 export function instructionValue(value: string): string {
@@ -444,14 +473,16 @@ export const PLACEHOLDER_PATTERNS: ReadonlyArray<{ insertText: string; detail: s
  * The placeholders and patterns for the `file=` value `value` up to the
  * cursor, which starts at column `valueStart`. They replace an open `{…`
  * before the cursor and are inserted at the cursor otherwise. The SQL file
- * and the export dialog offer the same ones.
+ * and the export dialog offer the same ones, and `{:name}` for each
+ * `variables` name (`:bis`) of the query.
  */
-export function filePlaceholderCompletions(value: string, valueStart: number): { from: number; items: AssistCompletion[] } {
+export function filePlaceholderCompletions(value: string, valueStart: number, variables: readonly string[] = []): { from: number; items: AssistCompletion[] } {
     const open = value.lastIndexOf('{');
     const from = valueStart + (open > value.lastIndexOf('}') ? open : value.length);
     const items = EXPORT_PLACEHOLDER_NAMES.map((name, i): AssistCompletion => ({
         label: `{${name}}`, insertText: `{${name}}`, kind: 'placeholder', detail: PLACEHOLDER_DOCS[name], sortText: String(i).padStart(2, '0')
     }));
+    variables.forEach((name, i) => items.push(variableCompletion(name, `o${String(i).padStart(3, '0')}`)));
     PLACEHOLDER_PATTERNS.forEach((pattern, i) => items.push({
         label: pattern.insertText, insertText: pattern.insertText, kind: 'placeholder', detail: pattern.detail, sortText: `p${i}`
     }));
@@ -460,20 +491,23 @@ export function filePlaceholderCompletions(value: string, valueStart: number): {
 
 /**
  * The placeholders for the file name or folder field of the export dialog,
- * the same as in a SQL file, each with what it gives at `now`.
+ * the same as in a SQL file, each with what it gives at `now`; a `{:name}`
+ * has no example, as its value is asked when the file runs.
  */
 export function placeholderFieldCompletions(
     text: string,
     cursor: number,
-    values: ExportPlaceholders
+    values: ExportPlaceholders,
+    variables: readonly string[] = []
 ): { from: number; items: PlaceholderSuggestion[] } {
     const at = Math.max(0, Math.min(cursor, text.length));
-    const { from, items } = filePlaceholderCompletions(text.slice(0, at), 0);
+    const { from, items } = filePlaceholderCompletions(text.slice(0, at), 0, variables);
     return {
         from,
         items: items.map((item) => {
             const filled = fillExportPlaceholders(item.insertText, values);
-            return { label: item.label, insertText: item.insertText, detail: item.detail, example: 'text' in filled ? filled.text : undefined };
+            const example = 'text' in filled && filled.text !== item.insertText ? filled.text : undefined;
+            return { label: item.label, insertText: item.insertText, detail: item.detail, example };
         })
     };
 }
@@ -481,7 +515,8 @@ export function placeholderFieldCompletions(
 /**
  * Where the file of an instruction with this file name and folder would be
  * written if it ran now — the same check as when the SQL file runs — or that
- * a save dialog asks each time, for an empty name.
+ * a save dialog asks each time, for an empty name. A `{:name}` stays in the
+ * path and is listed in `asks`, as its value is asked when the file runs.
  */
 export function instructionTargetPreview(
     typedName: string,
@@ -493,22 +528,26 @@ export function instructionTargetPreview(
 ): ExportTargetPreview {
     const file = instructionFile(typedName, folder, documentFolder, pathApi);
     if (!file) return { ask: true };
-    return resolveExportTarget(file, format, documentFolder, values, pathApi);
+    const resolved = resolveExportTarget(file, format, documentFolder, values, pathApi);
+    const asks = fileVariableNames(file);
+    return 'path' in resolved && asks.length > 0 ? { ...resolved, asks: asks.map((name) => `{${name}}`) } : resolved;
 }
 
 /**
  * The help the export dialog gets while an instruction for the SQL file
- * `documentFileName` is written. Every answer is computed for the moment it
- * is asked, so the examples and the preview show what a run now would give.
+ * `documentFileName` is written, with `{:name}` for each `variables` name of
+ * its query. Every answer is computed for the moment it is asked, so the
+ * examples and the preview show what a run now would give.
  */
 export function instructionFileAssist(
     documentFolder: string | undefined,
     documentFileName: string,
-    now: () => Date = () => new Date()
+    now: () => Date = () => new Date(),
+    variables: readonly string[] = []
 ): ExportFileAssist {
     const values = () => exportPlaceholders(now(), documentFileName);
     return {
-        complete: (text, cursor) => placeholderFieldCompletions(text, cursor, values()),
+        complete: (text, cursor) => placeholderFieldCompletions(text, cursor, values(), variables),
         preview: (fileName, folder, format) => instructionTargetPreview(
             fileName, folder, EXPORT_FILE_EXTENSIONS[format] ? format : 'csv', documentFolder, values()
         )
@@ -519,8 +558,10 @@ export function instructionFileAssist(
  * The suggestions for the text before the cursor on a line. `trigger` is the
  * character that opened them, if one did: a blank, `=` or `{` only inside an
  * `-- @export` line, `@` only after `--`. Columns count from the line start.
+ * `variables` are the `:name` placeholders of the query below the line,
+ * offered as `{:name}` in `file=`.
  */
-export function exportInstructionCompletions(linePrefix: string, trigger?: string): { from: number; items: AssistCompletion[] } | null {
+export function exportInstructionCompletions(linePrefix: string, trigger?: string, variables: readonly string[] = []): { from: number; items: AssistCompletion[] } | null {
     const start = INSTRUCTION_START.exec(linePrefix);
     if (!start) {
         if (trigger !== undefined && trigger !== '@') return null;
@@ -542,8 +583,15 @@ export function exportInstructionCompletions(linePrefix: string, trigger?: strin
     const rest = linePrefix.slice(restStart);
     if (rest === '' || !/^\s/.test(rest)) return null;
     const tokens = instructionTokens(rest, restStart);
-    // Inside a quoted value nothing is suggested.
-    if (tokens.length > 0 && tokens[tokens.length - 1].open) return null;
+    const last = tokens[tokens.length - 1];
+    // Inside a quoted value nothing is suggested but the placeholders of a
+    // quoted file=, which holds a name with blanks.
+    if (last?.open) {
+        const quotedFile = /^file=(["'])/i.exec(last.text);
+        if (!quotedFile || trigger === ' ' || trigger === '=') return null;
+        const valueStart = last.start + quotedFile[0].length;
+        return filePlaceholderCompletions(last.text.slice(quotedFile[0].length), valueStart, variables);
+    }
     const endsInBlank = /\s$/.test(rest);
     const current = endsInBlank || tokens.length === 0 ? { text: '', start: linePrefix.length, end: linePrefix.length } : tokens[tokens.length - 1];
     const done = endsInBlank ? tokens : tokens.slice(0, -1);
@@ -569,7 +617,7 @@ export function exportInstructionCompletions(linePrefix: string, trigger?: strin
         const valueStart = current.start + eq + 1;
         const value = current.text.slice(eq + 1);
         if (key === 'file') {
-            return filePlaceholderCompletions(value, valueStart);
+            return filePlaceholderCompletions(value, valueStart, variables);
         }
         const doc = format ? EXPORT_OPTION_DOCS[format][key] : undefined;
         if (!doc?.values || trigger === '{') return null;
@@ -654,7 +702,7 @@ export function exportInstructionHover(lineText: string, column: number): { mark
     if (key === 'file') {
         const placeholders = EXPORT_PLACEHOLDER_NAMES
             .map((name) => `- \`{${name}}\` — ${PLACEHOLDER_DOCS[name]}`).join('\n');
-        return { markdown: `**file=** — ${FILE_OPTION_DOC}\n\n${placeholders}\n\n${PLACEHOLDER_OFFSET_DOC}`, ...range };
+        return { markdown: `**file=** — ${FILE_OPTION_DOC}\n\n${placeholders}\n- ${VARIABLE_PLACEHOLDER_DOC}\n\n${PLACEHOLDER_OFFSET_DOC}`, ...range };
     }
     const doc = format ? EXPORT_OPTION_DOCS[format][key] : undefined;
     return doc ? { markdown: optionMarkdown(key, doc), ...range } : null;
@@ -745,7 +793,7 @@ export class ExportInstructionAssist implements vscode.Disposable {
             purpose: 'instruction',
             submitLabel: target.instruction ? 'Update' : 'Insert',
             validate: (c) => instructionChoiceProblem(c, documentFolder, values),
-            fileAssist: instructionFileAssist(documentFolder, document.fileName)
+            fileAssist: instructionFileAssist(documentFolder, document.fileName, undefined, fileVariablesOf(target.sql))
         });
         if (!choice) return;
         if (document.isClosed) {
@@ -786,7 +834,7 @@ export class ExportInstructionAssist implements vscode.Disposable {
     private completions(document: vscode.TextDocument, position: vscode.Position, context: vscode.CompletionContext): vscode.CompletionItem[] | undefined {
         const prefix = document.lineAt(position.line).text.slice(0, position.character);
         const trigger = context.triggerKind === vscode.CompletionTriggerKind.TriggerCharacter ? context.triggerCharacter : undefined;
-        const result = exportInstructionCompletions(prefix, trigger);
+        const result = exportInstructionCompletions(prefix, trigger, this.queryVariablesBelow(document, position, prefix));
         if (!result || result.items.length === 0) return undefined;
         const range = new vscode.Range(position.line, result.from, position.line, position.character);
         return result.items.map((spec) => {
@@ -799,6 +847,15 @@ export class ExportInstructionAssist implements vscode.Disposable {
             if (spec.retrigger) item.command = { command: 'editor.action.triggerSuggest', title: 'Suggest' };
             return item;
         });
+    }
+
+    /** The `:name` placeholders of the query an `-- @export` line with `file=` stands above. */
+    private queryVariablesBelow(document: vscode.TextDocument, position: vscode.Position, prefix: string): string[] {
+        if (!/^\s*--\s*@export\b.*\bfile=/i.test(prefix)) return [];
+        const text = document.getText();
+        if (text.length > 2_000_000) return [];
+        const target = locateExportTarget(text, document.offsetAt(position));
+        return 'error' in target ? [] : fileVariablesOf(target.sql);
     }
 
     private hover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
