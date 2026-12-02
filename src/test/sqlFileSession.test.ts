@@ -19,6 +19,8 @@ import {
     statementToExecute,
     summarizeExecution,
     summarizeFileRun,
+    statementResult,
+    runSummaryText,
     tabShowsUri,
     resultValueText,
     statementErrorText,
@@ -164,6 +166,56 @@ test('summarizeExecution lists every statement of a script', () => {
 });
 
 // ===== summarizeFileRun =====
+
+test('statementResult says what a query did and warns when an UPDATE, DELETE or MERGE matched no row', () => {
+    assert.deepEqual(statementResult([{ command: 'UPDATE', rowCount: 42 }]), { text: 'UPDATE 42 rows' });
+    assert.deepEqual(statementResult([{ command: 'CREATE', rowCount: null }]), { text: 'CREATE' });
+    assert.deepEqual(statementResult([{ command: 'INSERT', rowCount: 0 }]), { text: 'INSERT 0 rows' }, 'no row to insert is no mismatch');
+    assert.deepEqual(statementResult([{ command: 'DELETE', rowCount: 0 }]), { text: 'DELETE 0 rows — no row matched', warning: true });
+    assert.deepEqual(statementResult([{ command: 'MERGE', rowCount: 0 }, { command: 'UPDATE', rowCount: 0 }, { command: 'DO', rowCount: null }]),
+        { text: 'MERGE 0 rows, UPDATE 0 rows, DO — 2 statements matched no row', warning: true });
+    assert.equal(statementResult([{ command: null, rowCount: null }]), undefined);
+});
+
+test('runSummaryText adds up the rows per command and says how the run and its transaction ended', () => {
+    const results = [
+        { command: 'SET', rowCount: null },
+        { command: 'INSERT', rowCount: 10 },
+        { command: 'UPDATE', rowCount: 40 },
+        { command: 'UPDATE', rowCount: 2 },
+        { command: 'DELETE', rowCount: 0 },
+        { command: 'SELECT', rowCount: 7 }
+    ];
+    assert.equal(runSummaryText({ command: 'Execute File', total: 6, ms: 1234, results, ending: 'committed' }),
+        'Execute File ran all 6 statements in 1.2 s: INSERT 10 rows, UPDATE 42 rows, DELETE 0 rows; committed.');
+    assert.equal(runSummaryText({ command: 'Execute Selection', total: 1, ms: 12, results: [] }), 'Execute Selection ran the statement in 12 ms.');
+    assert.equal(runSummaryText({ command: 'Execute File', total: 5, ms: 80, results: results.slice(0, 2), stop: { reason: 'failed', index: 2, line: 7 }, ending: 'rolled back' }),
+        'Execute File stopped at statement 3 of 5 (line 7) after 80 ms: INSERT 10 rows; rolled back.');
+    assert.equal(runSummaryText({ command: 'Execute File', total: 5, ms: 80, results: [], stop: { reason: 'cancelled', index: 2 }, ending: 'the transaction is left open' }),
+        'Execute File was cancelled after 80 ms, with 2 of 5 statements run; the transaction is left open.');
+});
+
+test('Execute File logs what every statement did and closes the run with the rows per command', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const counts: Record<string, { command: string; rowCount: number | null }> = {
+        [DO_BLOCK]: { command: 'DO', rowCount: null },
+        [UPDATE]: { command: 'UPDATE', rowCount: 42 },
+        [DELETE]: { command: 'DELETE', rowCount: 0 }
+    };
+    const { fileSessions, channel } = createFileSessions({ commitMode: 'manual', onQuery: (_client, sql) => counts[sql] });
+    t.after(() => fileSessions.dispose());
+
+    await fileSessions.executeFile(createEditor(SCRIPT, 0) as any);
+
+    assert.deepEqual(channel.statements.map((m) => m.result), [
+        { text: 'DO' },
+        { text: 'UPDATE 42 rows' },
+        { text: 'shown in the Data Viewer' },
+        { text: 'DELETE 0 rows — no row matched', warning: true }
+    ]);
+    const summary = channel.lines.at(-1)!;
+    assert.match(summary, /— RUN: Execute File ran all 4 statements in \d+ ms: UPDATE 42 rows, DELETE 0 rows; the transaction is left open\.$/);
+});
 
 test('summarizeFileRun tells how many statements ran and how many went to the Data Viewer', () => {
     assert.equal(summarizeFileRun('payroll.sql', 4, 1, 1234), 'Ran all 4 statements of payroll.sql in 1.2 s; 1 query opened in the Data Viewer.');
@@ -359,9 +411,9 @@ function createFileSessions(options: {
             this.lines.push(formatSessionMessage(message));
             this.keys.push(ref.key);
         },
-        finish(_ref: { key: string }, started: any, status: string, ms: number) {
+        finish(_ref: { key: string }, started: any, status: string, ms: number, result?: any) {
             const at = this.statements.indexOf(started);
-            if (at >= 0) this.statements[at] = { ...started, timer: { ...started.timer, status, ms } };
+            if (at >= 0) this.statements[at] = { ...started, timer: { ...started.timer, status, ms }, result };
         },
         /** The sessions an Execute command started in, in order. */
         runsStarted: [] as string[],
@@ -1498,14 +1550,19 @@ test('the entry of an export ends once its file is written', async (t) => {
     ]);
 });
 
-test('a selection run as one batch adds no statement entries', async (t) => {
+test('a selection run as one batch logs one statement entry with what it did, and leaves the panel as it is', async (t) => {
     recordWindowCalls(t, 'showInformationMessage');
-    const { fileSessions, channel } = createFileSessions();
+    const { fileSessions, channel } = createFileSessions({
+        onQuery: () => [{ command: 'DO', rowCount: null }, { command: 'UPDATE', rowCount: 0 }]
+    });
     t.after(() => fileSessions.dispose());
+    const selected = `${DO_BLOCK};\n\n${SET_CONFIG};`;
 
-    await fileSessions.execute(selecting(FILE, DO_BLOCK) as any);
+    await fileSessions.execute(selecting(FILE, selected) as any);
 
-    assert.deepEqual(channel.statements, []);
+    assert.deepEqual(channel.statements.map((m) => [m.link.text, m.timer.status, m.result]), [
+        [`line ${FILE.slice(0, FILE.indexOf(selected)).split('\n').length}`, 'done', { text: 'DO, UPDATE 0 rows — one statement matched no row', warning: true }]
+    ]);
     assert.deepEqual(channel.revealed, [], 'without messages the panel stays as it is');
 });
 
@@ -1601,7 +1658,8 @@ test('commit per run commits Execute File once every statement has run, and says
 
     assert.deepEqual(events, ['run:BEGIN', `run:${DO_BLOCK}`, `run:${UPDATE}`, `view:${SELECT}`, `run:${DELETE}`, 'run:COMMIT']);
     assert.equal(manager.get(`file:${URI}`)?.transactionState, 'idle');
-    assert.match(channel.lines.at(-1)!, /— RUN: Committed the transaction of the run$/);
+    assert.match(channel.lines.at(-2)!, /— RUN: Committed the transaction of the run$/);
+    assert.match(channel.lines.at(-1)!, /— RUN: Execute File ran all 4 statements in \d+ ms; committed\.$/);
     assert.match(String(infos[0][0]), /^Ran all 4 statements of payroll\.sql/);
 });
 
@@ -1619,7 +1677,8 @@ test('commit per run rolls Execute File back when a statement fails, and the err
     await fileSessions.executeFile(createEditor(SCRIPT, 0) as any);
 
     assert.equal(events.at(-1), 'run:ROLLBACK');
-    assert.match(channel.lines.at(-1)!, /— RUN: Rolled back the transaction of the run$/);
+    assert.match(channel.lines.at(-2)!, /— RUN: Rolled back the transaction of the run$/);
+    assert.match(channel.lines.at(-1)!, /— RUN: Execute File stopped at statement 4 of 4 \(line 16\) after \d+ ms; rolled back\.$/);
     assert.equal(errors[0][0],
         'Execute File stopped at statement 4 of 4 (line 16); the 3 statements before it were rolled back: permission denied for table tmp');
 });
