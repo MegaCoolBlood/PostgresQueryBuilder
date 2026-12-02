@@ -14,6 +14,10 @@ Work through the steps in order and stop at the checkpoint.
   weaken a test to get there.
 - Run `git status --short`. Report anything uncommitted so the user can decide
   whether it belongs in this release.
+- Releases are cut from `dev` following
+  [.github/instructions/git-workflow.instructions.md](../instructions/git-workflow.instructions.md):
+  check that every finished feature branch is merged into `dev`, then
+  `git switch dev` and `git switch -c release/<version>`.
 
 ## 2. Collect what changed
 
@@ -59,5 +63,9 @@ Each one bumps the version in `package.json`, runs `vsce package` and builds the
 CLI executable. Report the resulting `.vsix` file name and remind the user that
 the installed extension only picks up the change after reloading the window.
 
-Do not commit, tag or push unless the user asks. `npm run d` tags the last
-commit with the version and pushes the tag, so run it only when asked to.
+Do not commit, tag or push unless the user asks. When asked to commit, commit
+`chore: release <version>` on `release/<version>`, merge it `--no-ff` into
+`dev`, delete it, and merge `dev` `--no-ff` into `main`. `npm run tag` (and
+`npm run d`, which ends with it) tags the last commit with the version and
+pushes the tag, so run it only when asked to, and only on `main` after that
+merge.
