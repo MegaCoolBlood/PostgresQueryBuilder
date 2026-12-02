@@ -601,6 +601,7 @@ test('the connection form marks a connection for plpgsql_check with a checkbox, 
 });
 
 test('connectionConfigFromForm stores a commit mode other than auto-commit, and nothing for auto-commit', () => {
+    assert.equal(connectionConfigFromForm({ ...formMessage, commitMode: 'statement' }).commitMode, 'statement');
     assert.equal(connectionConfigFromForm({ ...formMessage, commitMode: 'manual' }).commitMode, 'manual');
     assert.equal(connectionConfigFromForm({ ...formMessage, commitMode: 'run' }).commitMode, 'run');
     assert.equal('commitMode' in connectionConfigFromForm({ ...formMessage, commitMode: 'auto' }), false);
@@ -612,7 +613,7 @@ test('the connection form offers the commit behaviour of new sessions, prefilled
     const cm = createManager(fakePoolFactory().factory);
     const html: string = (cm as any).getConnectionFormHtml({ cspSource: 'vscode-webview:' });
 
-    assert.match(html, /<label for="commitMode">Commit behaviour of new sessions<\/label>\s*<select id="commitMode">\s*<option value="auto">Auto-commit<\/option>\s*<option value="manual">Manual commit<\/option>\s*<option value="run">Commit per run<\/option>\s*<\/select>/);
+    assert.match(html, /<label for="commitMode">Commit behaviour of new sessions<\/label>\s*<select id="commitMode">\s*<option value="auto">Auto-commit<\/option>\s*<option value="statement">Commit per statement<\/option>\s*<option value="manual">Manual commit<\/option>\s*<option value="run">Commit per run<\/option>\s*<\/select>/);
     assert.match(html, /if \(msg\.commitMode\) document\.getElementById\('commitMode'\)\.value = msg\.commitMode;/);
     assert.match(html, /const commitMode = document\.getElementById\('commitMode'\)\.value;/);
 });

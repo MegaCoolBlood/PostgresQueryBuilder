@@ -1355,7 +1355,7 @@ test('the panel shows uncommitted changes with Commit and Rollback, and a failed
 test('the commit behaviour sits next to Clear on Execute and the open transaction is styled from tokens', () => {
     const source = fs.readFileSync(path.join(ROOT, 'src', 'sessionMessages.ts'), 'utf8');
     const { html } = resolveView();
-    assert.match(html, /<select id="commitMode" class="commit-mode" aria-label="Commit behaviour of this session"[^>]*>\s*<option value="auto" title="[^"]+">Auto-commit<\/option><option value="manual" title="[^"]+">Manual commit<\/option><option value="run" title="[^"]+">Commit per run<\/option>\s*<\/select>\s*<button class="btn btn-sm" id="resetSessionBtn" disabled title="Reset the database session[^"]+">[\s\S]*?Reset Session<\/button>\s*<label class="clear-on-execute"/);
+    assert.match(html, /<select id="commitMode" class="commit-mode" aria-label="Commit behaviour of this session"[^>]*>\s*<option value="auto" title="[^"]+">Auto-commit<\/option><option value="statement" title="[^"]+">Commit per statement<\/option><option value="manual" title="[^"]+">Manual commit<\/option><option value="run" title="[^"]+">Commit per run<\/option>\s*<\/select>\s*<button class="btn btn-sm" id="resetSessionBtn" disabled title="Reset the database session[^"]+">[\s\S]*?Reset Session<\/button>\s*<label class="clear-on-execute"/);
     assert.match(html, /<button class="btn btn-sm" id="commitBtn" hidden title="[^"]+">[\s\S]*?Commit<\/button>/);
     assert.match(html, /<button class="btn btn-sm" id="rollbackBtn" hidden title="[^"]+">[\s\S]*?Rollback<\/button>/);
     assert.match(source, /\.tx-state\.open \{ color: var\(--c-warning\); background: color-mix\(in srgb, var\(--c-warning\) 14%, transparent\); \}/);

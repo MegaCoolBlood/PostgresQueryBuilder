@@ -3,7 +3,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { FieldDef, QueryResult } from 'pg';
 import type { ConnectionManager } from './connectionManager';
-import type { DbSession, DbSessionManager, DbSessionRef, SessionClient, SessionNotice } from './dbSession';
+import { COMMIT_MODE_LABELS, refusedInTransaction, statementRefusedInTransaction } from './dbSession';
+import type { CommitMode, DbSession, DbSessionManager, DbSessionRef, SessionClient, SessionNotice } from './dbSession';
 import { ExportCancelledError, ExportTracker, fetchRowsInBatches } from './exportProgress';
 import { isModifyingSql, type ModifyHistoryStore } from './modifyHistoryStore';
 import { getErrorMessage, Logger } from './logger';
@@ -206,6 +207,32 @@ export function splitStatements(sql: string): string[] {
     return statementRanges(sql)
         .filter((range): range is { start: number; end: number } => range !== null)
         .map((range) => sql.slice(range.start, range.end));
+}
+
+/**
+ * Whether Execute Selection runs `statements` one after the other, like
+ * Execute File, instead of as one query: always in Commit per statement, and
+ * whenever one of them cannot run in a transaction block — sent as one query,
+ * the statements form one.
+ */
+export function selectionRunsStepwise(mode: CommitMode, statements: ReadonlyArray<string>): boolean {
+    return statements.length > 1 && (mode === 'statement' || statements.some(refusedInTransaction));
+}
+
+/** The start of `sql` on one line, to name a statement in a message. */
+function statementHead(sql: string): string {
+    const oneLine = sql.replace(/\s+/g, ' ').trim();
+    return oneLine.length > 60 ? `${oneLine.slice(0, 60).trimEnd()}…` : oneLine;
+}
+
+/**
+ * How a run goes after the check of {@link SqlFileSessions.checkTransactionBlocks}:
+ * the commit mode it runs in, when not the session's own, and how the
+ * transaction left open before it is ended first.
+ */
+interface RunSetup {
+    mode?: CommitMode;
+    end?: 'commit' | 'rollback';
 }
 
 /**
@@ -597,15 +624,34 @@ export class SqlFileSessions implements vscode.Disposable {
         if (!await this.connectionManager.ensureConnected()) {
             return;
         }
-        this.messages.runStarting(fileSessionRef(document.uri, document.fileName));
-        // A selection holding an export instruction runs statement by
-        // statement, like Execute File, so each query can go where it is told.
-        if (plan.statements.some((statement) => statement.instruction)) {
-            await this.runStepwise(editor, plan.statements, 'Execute Selection');
+        const { ref, session } = this.acquire(document);
+        const sqls = plan.statements.map((statement) => text.slice(statement.start, statement.end));
+        const setup = await this.checkTransactionBlocks(document, ref, session, plan.statements, sqls, 'Execute Selection');
+        if (!setup) {
             return;
         }
+        this.messages.runStarting(ref);
+        if (setup.end && !await this.endTransaction(ref, session, setup.end, 'the open transaction before the run')) {
+            return;
+        }
+        await session.withCommitMode(setup.mode, () =>
+            // A selection holding an export instruction runs statement by
+            // statement, like Execute File, so each query can go where it is told.
+            plan.statements.some((statement) => statement.instruction) || selectionRunsStepwise(session.commitMode, sqls)
+                ? this.runStepwise(editor, plan.statements, 'Execute Selection')
+                : this.executeWhole(editor, target, ref, session));
+    }
 
-        const { ref, session } = this.acquire(document);
+    /**
+     * Execute Selection of `target` as one query, or in the Data Viewer when it
+     * is a single query returning rows.
+     */
+    private async executeWhole(
+        editor: vscode.TextEditor,
+        target: StatementTarget,
+        ref: DbSessionRef,
+        session: DbSession
+    ): Promise<void> {
         const statements = splitStatements(target.sql);
         const opensViewer = !!this.openQueryView && statements.length === 1 && isResultQuery(statements[0]);
         // A query only shown in the Data Viewer changes nothing a run would have to commit.
@@ -687,8 +733,68 @@ export class SqlFileSessions implements vscode.Disposable {
         if (!await this.connectionManager.ensureConnected()) {
             return;
         }
-        this.messages.runStarting(fileSessionRef(document.uri, document.fileName));
-        await this.runStepwise(editor, plan.statements, 'Execute File');
+        const { ref, session } = this.acquire(document);
+        const sqls = plan.statements.map((statement) => text.slice(statement.start, statement.end));
+        const setup = await this.checkTransactionBlocks(document, ref, session, plan.statements, sqls, 'Execute File');
+        if (!setup) {
+            return;
+        }
+        this.messages.runStarting(ref);
+        if (setup.end && !await this.endTransaction(ref, session, setup.end, 'the open transaction before the run')) {
+            return;
+        }
+        await session.withCommitMode(setup.mode, () => this.runStepwise(editor, plan.statements, 'Execute File'));
+    }
+
+    /**
+     * Before anything runs: when a statement that cannot run in a transaction
+     * block — `CREATE INDEX CONCURRENTLY` — would land in one, the transaction
+     * the session has open or the one an earlier statement opens in Manual
+     * commit or Commit per run, ask whether to run every statement on its own
+     * instead. The session keeps its commit mode. Null when cancelled.
+     */
+    private async checkTransactionBlocks(
+        document: vscode.TextDocument,
+        ref: DbSessionRef,
+        session: DbSession,
+        statements: ReadonlyArray<PlannedStatement>,
+        sqls: ReadonlyArray<string>,
+        command: 'Execute File' | 'Execute Selection'
+    ): Promise<RunSetup | null> {
+        const state = session.transactionState;
+        const mode = session.commitMode;
+        const found = statementRefusedInTransaction(mode, sqls, state === 'open' || state === 'failed');
+        if (!found) {
+            return {};
+        }
+        const line = document.positionAt(statements[found.index].start).line + 1;
+        const what = `Statement ${found.index + 1} (line ${line}), "${statementHead(sqls[found.index])}", cannot run inside a transaction block`;
+        const perStatement = 'each statement is committed on its own, as in "Commit per statement"; the session stays in '
+            + `"${COMMIT_MODE_LABELS[mode]}".`;
+        const RUN = 'Run per Statement';
+        const COMMIT = 'Commit and Run per Statement';
+        const ROLLBACK = 'Roll Back and Run per Statement';
+        if (found.transaction === 'opened') {
+            const choice = await vscode.window.showWarningMessage(
+                `${what}, but in "${COMMIT_MODE_LABELS[mode]}" an earlier statement opens one, so ${command} would stop there.`,
+                { modal: true, detail: `With ${RUN}, ${perStatement}` },
+                RUN
+            );
+            return choice === RUN ? { mode: 'statement' } : null;
+        }
+        const failed = state === 'failed';
+        const choices = failed ? [ROLLBACK] : [COMMIT, ROLLBACK];
+        const choice = await vscode.window.showWarningMessage(
+            `${what}, but the database session of ${ref.label} has ${failed ? 'a failed' : 'an open'} transaction, so ${command} would stop there.`,
+            {
+                modal: true,
+                detail: `${failed ? 'The failed transaction can only be rolled back' : 'The open transaction is committed or rolled back first'}; then ${perStatement}`
+            },
+            ...choices
+        );
+        if (choice === COMMIT) return { mode: 'statement', end: 'commit' };
+        if (choice === ROLLBACK) return { mode: 'statement', end: 'rollback' };
+        return null;
     }
 
     /**
@@ -1229,21 +1335,35 @@ export class SqlFileSessions implements vscode.Disposable {
      * End the transaction of a run in `run` mode: COMMIT when every statement
      * succeeded, ROLLBACK otherwise; the log of the session says which.
      */
-    private async endRunTransaction(ref: DbSessionRef, session: DbSession, succeeded: boolean): Promise<void> {
+    private async endRunTransaction(ref: DbSessionRef, session: DbSession, succeeded: boolean): Promise<string | undefined> {
         const state = session.transactionState;
-        if (state !== 'open' && state !== 'failed') return;
-        const commit = succeeded && state === 'open';
+        if (state !== 'open' && state !== 'failed') return undefined;
+        const how = succeeded && state === 'open' ? 'commit' : 'rollback';
+        if (await this.endTransaction(ref, session, how, 'the transaction of the run')) {
+            return how === 'commit' ? 'committed' : 'rolled back';
+        }
+        return `${how === 'commit' ? 'committing' : 'rolling back'} the transaction failed`;
+    }
+
+    /**
+     * End the open transaction of `session` — `what` it is, for the log — with
+     * COMMIT or ROLLBACK. False, after saying why, when that failed.
+     */
+    private async endTransaction(ref: DbSessionRef, session: DbSession, how: 'commit' | 'rollback', what: string): Promise<boolean> {
+        const commit = how === 'commit';
         try {
             if (commit) {
                 await session.commit();
             } else {
                 await session.rollback();
             }
-            this.messages.append(ref, transactionMessage(ref.label, commit ? 'Committed the transaction of the run' : 'Rolled back the transaction of the run'));
+            this.messages.append(ref, transactionMessage(ref.label, `${commit ? 'Committed' : 'Rolled back'} ${what}`));
+            return true;
         } catch (err: unknown) {
-            const text = `${commit ? 'Committing' : 'Rolling back'} the transaction of the run failed: ${statementErrorText(err)}`;
+            const text = `${commit ? 'Committing' : 'Rolling back'} ${what} failed: ${statementErrorText(err)}`;
             this.messages.append(ref, { ...transactionMessage(ref.label, text), severity: 'ERROR' });
             vscode.window.showErrorMessage(`${text} (database session of ${ref.label})`);
+            return false;
         }
     }
 

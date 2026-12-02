@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { DbSessionManager, parseCommitMode, runsOutsideTransaction, type CommitMode, type DbSessionManagerOptions } from '../dbSession';
+import {
+    DbSessionManager,
+    parseCommitMode,
+    refusedInTransaction,
+    runsOutsideTransaction,
+    statementRefusedInTransaction,
+    type CommitMode,
+    type DbSessionManagerOptions
+} from '../dbSession';
 
 /** Stands in for a `pg` client: records statements and can be told what to answer. */
 class FakeClient extends EventEmitter {
@@ -434,10 +442,52 @@ function createTransactionalSessions(mode: CommitMode = 'auto') {
     return { manager, clients, changes, setDefault: (value: CommitMode) => { defaultMode = value; } };
 }
 
-test('parseCommitMode knows the three modes and treats anything else as auto-commit', () => {
+test('parseCommitMode knows the four modes and treats anything else as auto-commit', () => {
+    assert.equal(parseCommitMode('statement'), 'statement');
     assert.equal(parseCommitMode('manual'), 'manual');
     assert.equal(parseCommitMode('run'), 'run');
     for (const value of ['auto', undefined, null, '', 'MANUAL', 42]) assert.equal(parseCommitMode(value), 'auto');
+});
+
+test('refusedInTransaction names what PostgreSQL refuses in a transaction block, not transaction control', () => {
+    for (const sql of ['CREATE INDEX CONCURRENTLY i ON t (a)', 'drop index concurrently idx_146d0001', 'VACUUM t',
+        '-- tidy up\nVACUUM t', 'COMMIT PREPARED \'x\'', 'ROLLBACK PREPARED \'x\'']) {
+        assert.equal(refusedInTransaction(sql), true, sql);
+    }
+    for (const sql of ['BEGIN', 'COMMIT', 'ROLLBACK', 'SAVEPOINT s', 'SET ROLE TO admin', 'CREATE INDEX i ON t (a)']) {
+        assert.equal(refusedInTransaction(sql), false, sql);
+    }
+});
+
+test('statementRefusedInTransaction finds the statement a transaction of the commit mode would refuse', () => {
+    const script = ['SET ROLE TO admin', 'CREATE INDEX CONCURRENTLY i1 ON t (a, b)', 'DROP INDEX CONCURRENTLY idx_146d0001'];
+    assert.deepEqual(statementRefusedInTransaction('manual', script, false), { index: 1, transaction: 'opened' });
+    assert.deepEqual(statementRefusedInTransaction('run', script, false), { index: 1, transaction: 'opened' });
+    assert.equal(statementRefusedInTransaction('auto', script, false), null);
+    assert.equal(statementRefusedInTransaction('statement', script, false), null);
+    assert.deepEqual(statementRefusedInTransaction('auto', script, true), { index: 1, transaction: 'open' }, 'the session has one open');
+    assert.equal(statementRefusedInTransaction('manual', script.slice(1), false), null, 'nothing opens one before them');
+    assert.equal(statementRefusedInTransaction('manual', ['UPDATE t SET a = 1', 'COMMIT', script[1]], false), null, 'committed before it');
+    assert.equal(statementRefusedInTransaction('auto', ['BEGIN', script[1]], false), null, 'the script opens one itself');
+    assert.deepEqual(statementRefusedInTransaction('manual', ['UPDATE t SET a = 1', 'ROLLBACK TO SAVEPOINT s', script[1]], false),
+        { index: 2, transaction: 'opened' }, 'a rollback to a savepoint stays in the transaction');
+});
+
+test('commit per statement opens no transaction, like auto-commit, and an Execute can run in it for once', async () => {
+    const { manager, clients } = createTransactionalSessions('manual');
+    const session = manager.acquire(REF, 'file');
+    manager.setCommitMode(REF.key, 'statement');
+    assert.equal(await session.beginForStatement('SET ROLE TO admin'), false);
+    assert.equal(clients.length, 0);
+
+    manager.setCommitMode(REF.key, 'manual');
+    const began = await session.withCommitMode('statement', async () => {
+        assert.equal(session.commitMode, 'statement');
+        return session.beginForStatement('SET ROLE TO admin');
+    });
+    assert.equal(began, false);
+    assert.equal(session.commitMode, 'manual', 'the session keeps its own mode');
+    assert.equal(manager.commitModeOf(REF.key), 'manual');
 });
 
 test('runsOutsideTransaction names what PostgreSQL refuses in a transaction and transaction control', () => {

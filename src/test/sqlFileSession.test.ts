@@ -1647,3 +1647,94 @@ test('a single SELECT of a selection opens the Data Viewer without a transaction
 
     assert.deepEqual(events, [`view:${SELECT}`]);
 });
+
+const INDEX_STATEMENTS = [
+    'SET ROLE TO admin',
+    'CREATE INDEX CONCURRENTLY indexname ON pks_ate_payroll.lohn (col1, col2)',
+    'CREATE INDEX CONCURRENTLY indexname2 ON pks_ate_payroll.tmp (col1, col2)',
+    'DROP INDEX CONCURRENTLY idx_146d0001',
+    'DROP INDEX CONCURRENTLY idx_299b0001'
+];
+const INDEX_SCRIPT = INDEX_STATEMENTS.map((sql) => `${sql};\n`).join('');
+
+test('a selection with CREATE INDEX CONCURRENTLY runs statement by statement, as no transaction block may hold it', async (t) => {
+    const infos = recordWindowCalls(t, 'showInformationMessage');
+    const warnings = recordWindowCalls(t, 'showWarningMessage');
+    const { fileSessions, events } = createFileSessions({ commitMode: 'auto' });
+    t.after(() => fileSessions.dispose());
+
+    await fileSessions.execute(selecting(INDEX_SCRIPT, INDEX_SCRIPT) as any);
+
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(events, INDEX_STATEMENTS.map((sql) => `run:${sql}`));
+    assert.match(String(infos[0][0]), /^Ran all 5 statements of the selection in payroll\.sql in /);
+});
+
+test('commit per statement runs a selection statement by statement and never sends BEGIN', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const { fileSessions, events, manager } = createFileSessions({ commitMode: 'statement' });
+    t.after(() => fileSessions.dispose());
+    const selected = `${UPDATE};\n${DELETE};`;
+
+    await fileSessions.execute(selecting(`${selected}\n`, selected) as any);
+    await fileSessions.executeFile(createEditor(INDEX_SCRIPT, 0) as any);
+
+    assert.deepEqual(events, [`run:${UPDATE}`, `run:${DELETE}`, ...INDEX_STATEMENTS.map((sql) => `run:${sql}`)]);
+    assert.equal(manager.get(`file:${URI}`)?.transactionState, 'idle');
+});
+
+test('in manual commit, a script with CREATE INDEX CONCURRENTLY asks to run per statement, and the session keeps its mode', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const answers = ['Run per Statement', undefined];
+    const warnings = recordWindowCalls(t, 'showWarningMessage', () => Promise.resolve(answers.shift()));
+    const { fileSessions, events, channel, manager } = createFileSessions({ commitMode: 'manual' });
+    t.after(() => fileSessions.dispose());
+
+    await fileSessions.executeFile(createEditor(INDEX_SCRIPT, 0) as any);
+
+    assert.equal(warnings[0][0], 'Statement 2 (line 2), "CREATE INDEX CONCURRENTLY indexname ON pks_ate_payroll.lohn…", '
+        + 'cannot run inside a transaction block, but in "Manual commit" an earlier statement opens one, so Execute File would stop there.');
+    assert.equal(warnings[0][1].modal, true);
+    assert.match(warnings[0][1].detail, /the session stays in "Manual commit"\.$/);
+    assert.deepEqual(warnings[0].slice(2), ['Run per Statement']);
+    assert.deepEqual(events, INDEX_STATEMENTS.map((sql) => `run:${sql}`), 'no BEGIN');
+    assert.equal(manager.commitModeOf(`file:${URI}`), 'manual');
+
+    events.length = 0;
+    await fileSessions.execute(selecting(INDEX_SCRIPT, INDEX_SCRIPT) as any);
+    assert.equal(warnings.length, 2);
+    assert.deepEqual(events, [], 'Cancel runs nothing');
+    assert.equal(channel.runsStarted.length, 1);
+});
+
+test('an open transaction is committed or rolled back before a script that may not run in one', async (t) => {
+    recordWindowCalls(t, 'showInformationMessage');
+    const answers = ['Commit and Run per Statement', 'Roll Back and Run per Statement'];
+    const warnings = recordWindowCalls(t, 'showWarningMessage', () => Promise.resolve(answers.shift()));
+    const { fileSessions, events, channel, manager } = createFileSessions({
+        commitMode: 'auto',
+        onQuery: (_client, sql) => {
+            if (/fail/.test(sql)) throw new Error('boom');
+            return undefined;
+        }
+    });
+    t.after(() => fileSessions.dispose());
+    const session = fileSessions.acquire(createDocument(INDEX_SCRIPT) as any).session;
+
+    await session.query('BEGIN');
+    events.length = 0;
+    await fileSessions.executeFile(createEditor(INDEX_SCRIPT, 0) as any);
+    assert.match(String(warnings[0][0]), /has an open transaction, so Execute File would stop there\.$/);
+    assert.deepEqual(warnings[0].slice(2), ['Commit and Run per Statement', 'Roll Back and Run per Statement']);
+    assert.deepEqual(events, ['run:COMMIT', ...INDEX_STATEMENTS.map((sql) => `run:${sql}`)]);
+    assert.ok(channel.lines.some((line) => /— RUN: Committed the open transaction before the run$/.test(line)));
+
+    await session.query('BEGIN');
+    await assert.rejects(session.query('SELECT fail'), /boom/);
+    events.length = 0;
+    await fileSessions.executeFile(createEditor(INDEX_SCRIPT, 0) as any);
+    assert.match(String(warnings[1][0]), /has a failed transaction/);
+    assert.deepEqual(warnings[1].slice(2), ['Roll Back and Run per Statement'], 'a failed transaction cannot be committed');
+    assert.deepEqual(events, ['run:ROLLBACK', ...INDEX_STATEMENTS.map((sql) => `run:${sql}`)]);
+    assert.equal(manager.get(`file:${URI}`)?.transactionState, 'idle');
+});
