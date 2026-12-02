@@ -32,6 +32,10 @@ SQL before it is written.
 - **Sessions that keep their state.** Every Data Viewer, and every SQL file,
   runs on a database session of its own: run a `DO` block or `set_config(…)`
   from the file, then look at the data it prepared with **View Data**.
+- **Know which database you are on.** Give a connection a colour, and the
+  status bar, the views, every panel and the psql console carry it; give it a
+  *Connection SQL* — `SET ROLE`, `SET search_path` — and every session of it
+  starts with that.
 - **Columns that act.** Name a column `pgsql_…`, `url_…` or `ps_…` and every
   value gets a button that runs the statement, opens the link or runs the
   command — a list of blocking sessions with a kill button in each row is one
@@ -90,6 +94,7 @@ under the category **PostgreSQL Query Booster**.
 | Commit behaviour of new sessions | yes | *Auto-commit* (default), *Manual commit* or *Commit per run* — how the database sessions of this connection commit until you choose otherwise in the *PostgreSQL Messages* panel; see [Commit behaviour](#commit-behaviour) |
 | Check SQL files with plpgsql_check in this database | no | Offer this connection for [plpgsql_check](#plpgsql_check); only kept when the database has the extension |
 | Connection SQL | no | SQL run at the start of every database session of this connection, the psql console included — `SET ROLE`, `SET search_path`, `set_config(…)`; see below |
+| Color | no | *Red*, *Orange*, *Yellow*, *Green*, *Blue* or *Purple*: marks everything that works on this connection while it is active; see below |
 | AI access (Copilot / MCP) | no | What AI assistants may do on this database, and whether they ask before writing; nothing is allowed by default, see [AI assistants (MCP)](#ai-assistants-mcp) |
 
 **Connection SQL.** What a database session of this connection should always
@@ -109,6 +114,14 @@ used: the error names the connection and its SQL, and nothing runs without
 it. The SQL must not leave a transaction open; a `BEGIN` without `COMMIT` is
 rolled back and refused. A `SET ROLE` changes what the views can see, just as
 it would in psql.
+
+**Color.** A connection with a *Color* shows it wherever you could otherwise
+mix up databases: the connection in the status bar, the schema nodes of the
+*Tables* and *Objects* views, a stripe along the top of every Data Viewer, the
+SQL editor, the *PostgreSQL Messages* panel and the dialogs, and the tab of
+the psql console. The colours are the chart colours of your theme, so they
+stay readable in light, dark and high-contrast themes; marking a production
+database red and a test database green is the usual choice.
 
 Connections saved before the SSL option existed keep their old behaviour,
 *Prefer SSL*: SSL is attempted first and falls back to an unencrypted
@@ -920,7 +933,8 @@ connection. Every psql command works there as usual: `\d`, `\dt`, `\x`,
   startup file that then loads your own `psqlrc`; the file is deleted when
   the console closes. If the connection SQL fails, leaves a transaction open
   or the psql is older than 11, the console disconnects instead of letting
-  you work without it.
+  you work without it. With a *Color* set, the terminal tab and its icon
+  carry it.
 - On Windows the console is switched to the Windows code page (`chcp`) before
   psql starts, so umlauts and quotation marks are displayed correctly.
 - `psql` is looked up on `PATH` and, on Windows, in
