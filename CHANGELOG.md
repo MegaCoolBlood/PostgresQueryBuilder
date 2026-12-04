@@ -1,8 +1,10 @@
 # Changelog
 
-## 4.2.0
+## 4.3.0
 
 - **Highlight values in the Data Viewer:** Negative balances, missing values or a particular status used to look like every other cell. Right-click a column header and choose *Conditional Formatting* to set a theme-aware text or background color, bold or italic for matching values. Rules are checked in order and the first match wins. *Apply* updates the grid without running the query and writes the rules into `-- @cell-format` comments above the `SELECT`, so copying or bookmarking the query keeps its formatting. The data and exports stay unchanged.
+
+## 4.2.0
 
 - **Scripts with CREATE INDEX CONCURRENTLY run:** A script such as `SET ROLE TO admin; CREATE INDEX CONCURRENTLY …; DROP INDEX CONCURRENTLY …;` stopped with `CREATE INDEX CONCURRENTLY cannot run inside a transaction block`: *Execute Selection* sent the selection as one query, which PostgreSQL runs as one transaction, and in *Manual commit* and *Commit per run* the run's own transaction enclosed the statement. The commit drop-down of the *PostgreSQL Messages* panel and the connection form have a new mode, *Commit per statement*: every statement is committed on its own, and *Execute Selection* runs a selection of several statements one after the other, like *Execute File*; the run stops at the first error, and the statements before it stay committed. In every mode, a selection with a statement that cannot run in a transaction — `CREATE INDEX CONCURRENTLY`, `VACUUM`, `CREATE DATABASE` — now runs statement by statement.
 
