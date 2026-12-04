@@ -701,6 +701,21 @@ test('query panel: the grid adopts the query the dialog stored', async () => {
         savedQueryStore.queries.push({
             id: 'new-id', name: 'Q', sql: 'SELECT * FROM t WHERE a = :a', parameters: [{ name: 'a', kind: 'text' }]
         });
+
+        test('bookmarking a formatted result previews the rule on the stored template without saving on open', async () => {
+            const { send, savedQueryStore } = await openCustomQueryPanel();
+            const template = 'SELECT :amount AS balance';
+            const header = '-- @cell-format {"column":"balance","op":"lt","value":0,"style":{"bold":true}}\n';
+            savedQueryStore.queries.push({ id: 'a', name: 'A', sql: template, parameters: [] });
+            const requests = captureBookmarkDialog();
+            try {
+                await send({ command: 'bookmarkQuery', id: 'a', sql: header + 'SELECT 42 AS balance' });
+                assert.equal(requests.list[0].editSql, header + template);
+                assert.equal(savedQueryStore.get('a')?.sql, template);
+            } finally {
+                requests.restore();
+            }
+        });
         requests.list[0].onSaved('new-id');
     } finally {
         requests.restore();

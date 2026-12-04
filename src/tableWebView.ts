@@ -28,7 +28,7 @@ import { ExportCancelledError, ExportTracker, notificationProgress } from './exp
 import { getJoinBuilderAssets } from './joinDialog';
 import { addBuilderTables, builderSqlFromState, builderTableRefs, loadBuilderMetadata, type QueryViewOptions } from './dataViewerBuilder';
 import type { ApplyTarget } from './applyToDocument';
-import { queryBarVariableNames } from './selectStatementExtractor';
+import { cellFormatHeader, queryBarVariableNames } from './selectStatementExtractor';
 import * as path from 'path';
 import * as fs from 'fs';
 
@@ -1891,11 +1891,14 @@ export class TableWebViewManager {
                 parameters: stored?.parameters ?? []
             });
         };
-        const id = typeof message.id === 'string' && message.id && store.get(message.id)
-            ? message.id
-            : undefined;
-        ManageBookmarksPanel.show(store, id
-            ? { id, onSaved }
+        const existing = typeof message.id === 'string' && message.id ? store.get(message.id) : undefined;
+        const header = cellFormatHeader(sql);
+        const storedHeader = existing ? cellFormatHeader(existing.sql) : '';
+        ManageBookmarksPanel.show(store, existing
+            ? {
+                id: existing.id, onSaved,
+                editSql: header === storedHeader ? undefined : header + existing.sql.slice(storedHeader.length)
+            }
             : {
                 draft: {
                     name: typeof message.name === 'string' ? message.name : '',

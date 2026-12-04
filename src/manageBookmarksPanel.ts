@@ -81,6 +81,8 @@ export interface BookmarkDraft {
 export interface BookmarkDialogRequest {
     /** Open the dialog on this existing query. */
     id?: string;
+    /** A Data Viewer rule change to preview on the stored SQL before saving. */
+    editSql?: string;
     /** Open the dialog on a new query seeded with this draft. */
     draft?: BookmarkDraft;
     /** Called once with the id of the query that was created or updated. */
@@ -252,7 +254,7 @@ export class ManageBookmarksPanel {
         const defaultWorkspace = vscode.workspace.getConfiguration('postgresQueryBuilder')
             .get<boolean>('newBookmarksToWorkspace', false);
         this.pendingDialog = request.id
-            ? { command: 'openDialog', mode: 'edit', id: request.id }
+            ? { command: 'openDialog', mode: 'edit', id: request.id, ...(request.editSql ? { sql: request.editSql } : {}) }
             : {
                 command: 'openDialog',
                 mode: 'create',
@@ -631,9 +633,9 @@ export class ManageBookmarksPanel {
         const noParams = document.getElementById('noParams');
         const editInEditorBtn = document.getElementById('editInEditor');
 
-        function openEditDialog(id) {
+        function openEditDialog(id, sql) {
             const item = queries.find(x => x.id === id);
-            if (item) openDialog(item, false);
+            if (item) openDialog(sql ? { ...item, sql } : item, false);
         }
 
         function openCreateDialog(draft) {
@@ -936,7 +938,7 @@ export class ManageBookmarksPanel {
                 if (msg.mode === 'create') {
                     openCreateDialog(msg.draft || {});
                 } else {
-                    openEditDialog(msg.id);
+                    openEditDialog(msg.id, msg.sql);
                 }
             }
         });

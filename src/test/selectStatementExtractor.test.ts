@@ -16,6 +16,19 @@ import {
     queryPlaceholderNames
 } from '../selectStatementExtractor';
 
+test('View Data and Apply to File include only the formatting header of the selected statement', () => {
+    const header = '-- @cell-format {"column":"balance","op":"null","style":{"bold":true}}';
+    const query = header + '\r\nSELECT balance FROM accounts';
+    const file = 'SELECT 1;\r\n-- report\r\n' + query + ';\r\nSELECT 3;';
+    const cursor = file.indexOf('FROM');
+    assert.equal(extractSelect(file, cursor)?.sql, query);
+    assert.equal(selectStatementForEditing(file, cursor)?.sql, query);
+    const range = selectStatementRange(file, cursor)!;
+    assert.equal(file.slice(range.start, range.end), query);
+    assert.equal(extractSelect(file, file.lastIndexOf('SELECT'))?.sql, 'SELECT 3');
+    assert.equal(extractSelect('/* note\n' + header + ' */\nSELECT 1', 0)?.sql, 'SELECT 1');
+});
+
 // ===== maskSql =====
 
 test('maskSql blanks single-quoted string literals but keeps length', () => {
