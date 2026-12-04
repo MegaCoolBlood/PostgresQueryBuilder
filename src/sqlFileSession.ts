@@ -38,7 +38,7 @@ import {
     type PlannedStatement,
     type QueryExporter
 } from './exportInstructions';
-import { queryPlaceholderNames } from './selectStatementExtractor';
+import { cellFormatHeader, cellFormatHeaderStart, queryPlaceholderNames } from './selectStatementExtractor';
 import { substituteTypedVariables, variableValueText, type VariableAnswers } from './sqlVariableValues';
 
 /** How an open SQL file holds its session. */
@@ -173,7 +173,8 @@ function statementEnds(masked: string): number[] {
 
 /**
  * The top-level statements of `text` as `[start, end)` ranges without their
- * semicolon and without leading or trailing comments. A semicolon inside a
+ * semicolon and without leading or trailing comments (except a Data Viewer
+ * formatting header on a query not being exported). A semicolon inside a
  * string, a quoted name, a comment, a dollar-quoted body (a `DO` block, a
  * function body) or a `BEGIN ATOMIC` body does not end a statement.
  */
@@ -182,6 +183,14 @@ export function statementRanges(text: string): Array<{ start: number; end: numbe
     let from = 0;
     return statementEnds(masked).map((end) => {
         const range = trimmedRange(masked, from, end);
+        if (range && /^(?:select|with)\b/i.test(text.slice(range.start, range.start + 7))) {
+            const prefix = text.slice(from, range.start);
+            // Export planning reads its instructions in the gap before the range.
+            if (!/^[ \t]*--[ \t]*@export\b/im.test(prefix)) {
+                const header = cellFormatHeaderStart(prefix);
+                if (header >= 0) range.start = from + header;
+            }
+        }
         from = end + 1;
         return range;
     });
@@ -331,7 +340,8 @@ export function isResultQuery(statement: string): boolean {
 
 /** The tab title of a Data Viewer opened for `sql`, as "View Data" names it. */
 export function queryViewTitle(sql: string): string {
-    const oneLine = sql.replace(/\s+/g, ' ').trim();
+    const body = sql.slice(cellFormatHeader(sql).length);
+    const oneLine = body.replace(/\s+/g, ' ').trim();
     return 'View Data: ' + (oneLine.length > 40 ? oneLine.slice(0, 40) + '…' : oneLine);
 }
 

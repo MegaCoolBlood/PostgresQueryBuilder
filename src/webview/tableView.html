@@ -98,6 +98,7 @@
         </div>
         <div class="status-bar" id="statusBar">
             <span id="changeCount">No pending changes</span>
+            <span id="cellFormatWarning" class="status-error" role="status"></span>
         </div>
         <div class="char-budget-badge" id="charBudgetBadge" style="display:none;" role="status" aria-live="polite"></div>
         <!-- Context Menu -->
@@ -105,6 +106,21 @@
             <input type="text" class="context-menu-search hidden" id="contextMenuSearch" placeholder="Search entries..." spellcheck="false" aria-label="Search menu entries" />
             <ul id="contextMenuItems"></ul>
             <div class="context-menu-empty hidden" id="contextMenuEmpty">No matching entry</div>
+        </div>
+        <div class="sql-dialog-overlay" id="cellFormatOverlay" style="display:none;">
+            <div class="sql-dialog" role="dialog" aria-modal="true" aria-labelledby="cellFormatTitle">
+                <div class="sql-dialog-header"><span id="cellFormatTitle">Conditional Formatting</span></div>
+                <div class="constraints-dialog-content">
+                    <p>The first matching rule sets the cell style. Apply writes the rules into the query as comments.</p>
+                    <div id="cellFormatRules"></div>
+                    <button class="btn btn-sm" id="cellFormatAdd">Add Rule</button>
+                    <div class="status-error" id="cellFormatError" role="alert"></div>
+                </div>
+                <div class="sql-dialog-footer">
+                    <button class="btn" id="cellFormatCancel">Cancel</button>
+                    <button class="btn btn-primary" id="cellFormatApply">Apply</button>
+                </div>
+            </div>
         </div>
         <!-- SQL Preview Dialog -->
         <div class="sql-dialog-overlay" id="sqlDialogOverlay" style="display:none;">

@@ -4,6 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 
 const {
+    splitCellFormatSql, readCellFormatRules, writeColumnFormats, withCellFormatHeader, cellFormatClasses,
     stripTrailingLimitOffset,
     parseSqlForWhere,
     findTopLevelKeywordIndex,
@@ -62,6 +63,49 @@ const {
     buildGroupEditWhere,
     buildGroupEditSql
 } = require(path.join(__dirname, '../../../src/webview/tableView.js'));
+
+// ===== Conditional formatting =====
+
+test('column rules survive query rewrites and reopening without changing the saved parameter template', () => {
+    const body = 'SELECT amount AS balance, state FROM accounts WHERE id = :id';
+    const text = { column: 'state', op: 'contains', value: 'due;\n:id', style: { background: 'orange' } };
+    const num = { column: 'balance', op: 'lt', value: 0, style: { text: 'red', bold: true } };
+    const sql = writeColumnFormats(writeColumnFormats(body, 'state', [text]), 'balance', [num]);
+    const where = assembleWhereQuery(parseSqlForWhere(sql), ['id = :id', 'amount < 10']);
+    const sorted = assembleOrderQuery(parseSqlForOrder(where).base, ['balance DESC']);
+    const saved = withCellFormatHeader(body, sorted);
+    assert.deepEqual(readCellFormatRules(splitCellFormatSql(saved).header), [text, num]);
+    assert.equal(splitCellFormatSql(sorted).body, body + ' AND amount < 10 ORDER BY balance DESC');
+    assert.equal(splitCellFormatSql(saved).body, body);
+    assert.equal(writeColumnFormats(writeColumnFormats(saved, 'state', []), 'balance', []), body);
+    assert.equal(splitCellFormatSql("SELECT $$\n-- @cell-format {}\n$$").header, '');
+});
+
+test('conditional styles use raw values, exact numeric bounds and the first matching rule', () => {
+    const rules = [
+        { op: 'null', style: { italic: true } },
+        { op: 'between', value: '9007199254740993', max: '9007199254740993.5', style: { bold: true } },
+        { op: 'gte', value: '9007199254740993', style: { text: 'green' } },
+        { op: 'eq', value: '0.00', style: { background: 'blue' } },
+        { op: 'equals', value: 'NULL', style: { text: 'red' } }
+    ];
+    assert.equal(cellFormatClasses(rules, null), ' cf-italic');
+    assert.equal(cellFormatClasses(rules, 'NULL'), ' cf-text cf-text-red');
+    assert.equal(cellFormatClasses(rules, 0), ' cf-bg cf-bg-blue');
+    assert.equal(cellFormatClasses(rules, ''), '');
+    assert.equal(cellFormatClasses(rules, '9007199254740992.99'), '');
+    assert.equal(cellFormatClasses(rules, '9007199254740993.50'), ' cf-bold');
+    assert.equal(cellFormatClasses(rules, '9007199254740994'), ' cf-text cf-text-green');
+});
+
+test('invalid format instructions identify the line and cannot inject a style', () => {
+    const rule = { column: 'note', op: 'contains', value: 'todo', style: { text: 'red" onclick="bad' } };
+    assert.throws(() => readCellFormatRules('\r\n-- @cell-format ' + JSON.stringify(rule)), /line 2:.*theme color/);
+    assert.throws(() => readCellFormatRules('-- @cell-format {'), /line 1:/);
+    assert.throws(() => readCellFormatRules('-- @cell-format ' + JSON.stringify({
+        ...rule, op: 'between', value: '10', max: '9', style: { italic: true }
+    })), /upper bound/);
+});
 
 // ===== 0.2.0: "Load More" for custom queries (stripTrailingLimitOffset) =====
 
