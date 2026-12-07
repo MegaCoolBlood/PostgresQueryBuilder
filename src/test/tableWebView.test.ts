@@ -8,7 +8,7 @@ import * as os from 'node:os';
 import { EventEmitter } from 'node:events';
 import { DbSessionManager } from '../dbSession';
 import { buildCustomResultColumns, buildColumnProbeSql, buildCellEditorFileName, cellEditorFileExtension, TableWebViewManager, queryEditorAssets, formatQueryBarText, buildDataViewerCsp, applyDataViewerCsp, normalizeQueryBarHeight, QUERY_BAR_HEIGHT_KEY, LOAD_ALL_WARNING_SETTING, LOAD_AND_SELECT_ALL, loadAllWarningRows, loadAllWarningText, needsLoadAllWarning } from '../tableWebView';
-import { QueryRunner } from '../queryRunner';
+import { QueryRunner, uniqueFieldNames } from '../queryRunner';
 import { QualifierStore } from '../tableStatementDrop';
 import { ManageBookmarksPanel } from '../manageBookmarksPanel';
 import { getIconSprite, getSharedStyles } from '../webviewAssets';
@@ -46,6 +46,13 @@ test('buildCustomResultColumns reports the type including its modifier', () => {
 
     assert.deepEqual(cols.map(c => c.fullType), ['character varying(5)', 'numeric(10,2)', 'text']);
     assert.deepEqual(cols.map(c => c.dataType), ['varchar', 'numeric', 'text']);
+});
+
+test('duplicate SQL output names survive display disambiguation in the grid metadata', () => {
+    const fields = ['deadline', 'deadline', 'format_deadline'].map(name => ({ name, dataTypeID: 25 }));
+    const cols = buildCustomResultColumns(uniqueFieldNames(fields), { 25: 'text' }, {});
+    assert.deepEqual(cols.map(c => c.name), ['deadline', 'deadline_2', 'format_deadline']);
+    assert.deepEqual(cols.map(c => c.originalName ?? c.name), fields.map(f => f.name));
 });
 
 test('buildCustomResultColumns falls back to the plain type name when no modifier is known', () => {
@@ -702,20 +709,6 @@ test('query panel: the grid adopts the query the dialog stored', async () => {
             id: 'new-id', name: 'Q', sql: 'SELECT * FROM t WHERE a = :a', parameters: [{ name: 'a', kind: 'text' }]
         });
 
-        test('bookmarking a formatted result previews the rule on the stored template without saving on open', async () => {
-            const { send, savedQueryStore } = await openCustomQueryPanel();
-            const template = 'SELECT :amount AS balance';
-            const header = '-- @cell-format {"column":"balance","op":"lt","value":0,"style":{"bold":true}}\n';
-            savedQueryStore.queries.push({ id: 'a', name: 'A', sql: template, parameters: [] });
-            const requests = captureBookmarkDialog();
-            try {
-                await send({ command: 'bookmarkQuery', id: 'a', sql: header + 'SELECT 42 AS balance' });
-                assert.equal(requests.list[0].editSql, header + template);
-                assert.equal(savedQueryStore.get('a')?.sql, template);
-            } finally {
-                requests.restore();
-            }
-        });
         requests.list[0].onSaved('new-id');
     } finally {
         requests.restore();
@@ -725,6 +718,21 @@ test('query panel: the grid adopts the query the dialog stored', async () => {
     assert.equal(msg.id, 'new-id');
     assert.equal(msg.sql, 'SELECT * FROM t WHERE a = :a');
     assert.deepEqual(msg.parameters, [{ name: 'a', kind: 'text' }]);
+});
+
+test('an existing bookmark previews the SQL formatting helper with its parameter and saves nothing on open', async () => {
+    const { send, savedQueryStore } = await openCustomQueryPanel();
+    const template = 'SELECT starts_at FROM t WHERE id = :id';
+    const edited = "SELECT starts_at, CASE WHEN starts_at < CURRENT_TIMESTAMP THEN 'background:red' END AS format_starts_at FROM t WHERE id = :id";
+    savedQueryStore.queries.push({ id: 'a', name: 'A', sql: template, parameters: [{ name: 'id', kind: 'number' }] });
+    const requests = captureBookmarkDialog();
+    try {
+        await send({ command: 'bookmarkQuery', id: 'a', sql: edited });
+        assert.equal(requests.list[0].editSql, edited);
+        assert.equal(savedQueryStore.get('a')?.sql, template);
+    } finally {
+        requests.restore();
+    }
 });
 
 test('query panel: bookmarking without a statement opens no dialog', async () => {

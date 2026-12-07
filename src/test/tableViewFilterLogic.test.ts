@@ -517,8 +517,9 @@ test('pruneColumnState keeps everything when the new result has no columns', () 
 test('the grid prunes the column state whenever a new column list arrives', () => {
     const fs = require('node:fs');
     const js = fs.readFileSync(path.join(__dirname, '../../../src/webview/tableView.js'), 'utf8');
-    assert.match(js, /columns = msg\.columns \|\| \[\];\s*pruneStateOfRemovedColumns\(\);/);
-    assert.match(js, /columns = msg\.columns \|\| columns;\s*if \(msg\.columns\) pruneStateOfRemovedColumns\(\);/);
+    const handler = (name: string) => js.split(`function ${name}(msg) {`)[1].split('\n    function ')[0];
+    assert.match(handler('handleColumnsLoaded'), /setResultColumns\(msg\.columns \|\| \[\]\);\s*pruneStateOfRemovedColumns\(\);/);
+    assert.match(handler('handleRowsLoaded'), /if \(msg\.columns\) \{\s*setResultColumns\(msg\.columns\);\s*pruneStateOfRemovedColumns\(\);/);
 });
 
 // ===== selectListExpressions / columnFilterTarget: filtering computed columns =====

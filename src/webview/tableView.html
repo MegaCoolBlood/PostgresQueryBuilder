@@ -98,7 +98,6 @@
         </div>
         <div class="status-bar" id="statusBar">
             <span id="changeCount">No pending changes</span>
-            <span id="cellFormatWarning" class="status-error" role="status"></span>
         </div>
         <div class="char-budget-badge" id="charBudgetBadge" style="display:none;" role="status" aria-live="polite"></div>
         <!-- Context Menu -->
@@ -111,9 +110,17 @@
             <div class="sql-dialog" role="dialog" aria-modal="true" aria-labelledby="cellFormatTitle">
                 <div class="sql-dialog-header"><span id="cellFormatTitle">Conditional Formatting</span></div>
                 <div class="constraints-dialog-content">
-                    <p>The first matching rule sets the cell style. Apply writes the rules into the query as comments.</p>
-                    <div id="cellFormatRules"></div>
-                    <button class="btn btn-sm" id="cellFormatAdd">Add Rule</button>
+                    <p>Apply adds a CASE expression to the query. Press Run to see the result. If the column already has formatting, the new rule is checked first.</p>
+                    <div class="cell-format-rule">
+                        <label>When <select id="cellFormatOperator"></select></label>
+                        <label id="cellFormatOperand">Value <input type="text" id="cellFormatValue"></label>
+                    </div>
+                    <div class="cell-format-rule">
+                        <label>Background <select id="cellFormatBackground"></select></label>
+                        <label>Text <select id="cellFormatText"></select></label>
+                        <label><input type="checkbox" id="cellFormatBold"> Bold</label>
+                        <label><input type="checkbox" id="cellFormatItalic"> Italic</label>
+                    </div>
                     <div class="status-error" id="cellFormatError" role="alert"></div>
                 </div>
                 <div class="sql-dialog-footer">

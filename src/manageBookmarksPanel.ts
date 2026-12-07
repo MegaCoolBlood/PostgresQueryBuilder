@@ -81,7 +81,7 @@ export interface BookmarkDraft {
 export interface BookmarkDialogRequest {
     /** Open the dialog on this existing query. */
     id?: string;
-    /** A Data Viewer rule change to preview on the stored SQL before saving. */
+    /** Edited Data Viewer SQL to preview without changing the bookmark until Save. */
     editSql?: string;
     /** Open the dialog on a new query seeded with this draft. */
     draft?: BookmarkDraft;

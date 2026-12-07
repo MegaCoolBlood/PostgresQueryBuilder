@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { ConnectionManager } from './connectionManager';
 import { TableWebViewManager } from './tableWebView';
-import { queryViewTitle, type SqlFileSessions } from './sqlFileSession';
+import type { SqlFileSessions } from './sqlFileSession';
 import { extractSelect, extractTableAliasMap, extractTableNames, queryVariableNames } from './selectStatementExtractor';
 import {
     LIST_ELEMENT_KINDS,
@@ -67,7 +67,7 @@ export class ViewDataFromSelect {
         const finalSql = await this.askForVariableValues(extraction.sql, { variables: extraction.variables });
         if (finalSql === undefined) return; // cancelled
         await this.tableWebViewManager.openQueryView(
-            finalSql, queryViewTitle(finalSql), vscode.ViewColumn.Beside, undefined, this.fileSessions?.acquire(doc).ref
+            finalSql, this.makeTitle(finalSql), vscode.ViewColumn.Beside, undefined, this.fileSessions?.acquire(doc).ref
         );
     }
 
@@ -153,6 +153,11 @@ export class ViewDataFromSelect {
             Logger.error('ViewDataFromSelect.loadColumnCatalog', err);
             return empty;
         }
+    }
+
+    private makeTitle(sql: string): string {
+        const oneLine = sql.replace(/\s+/g, ' ').trim();
+        return 'View Data: ' + (oneLine.length > 40 ? oneLine.slice(0, 40) + '…' : oneLine);
     }
 
     private getCache(): Record<string, unknown> {
