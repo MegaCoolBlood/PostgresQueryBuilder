@@ -3987,19 +3987,11 @@ function cellFormatProjection(raw) {
 
 const CELL_FORMAT_COLORS = ['red', 'orange', 'yellow', 'green', 'blue', 'purple'];
 
-function cellFormatClasses(value) {
-    if (typeof value !== 'string') return '';
-    const classes = [];
-    for (const part of value.toLowerCase().split(';')) {
-        const token = part.trim();
-        if (token === 'bold' || token === 'italic') classes.push('cf-' + token);
-        const color = /^(background|text):\s*([a-z]+)$/.exec(token);
-        if (color && CELL_FORMAT_COLORS.includes(color[2])) {
-            const base = color[1] === 'text' ? 'cf-text' : 'cf-bg';
-            classes.push(base, base + '-' + color[2]);
-        }
-    }
-    return classes.join(' ');
+// A helper's value is CSS for the cell and is applied as written. `color`
+// reports a text colour, which the NULL marker and the selection must know.
+function cellFormatStyle(value) {
+    const css = typeof value === 'string' ? value.trim() : '';
+    return css ? { css, color: /(?:^|;)\s*color\s*:/i.test(css) } : null;
 }
 
 function cellFormatOperators(dataType) {
@@ -4070,11 +4062,13 @@ function cellFormatQuery(sql, column, raw, rule, options) {
         predicate = rule.op === 'contains' ? `strpos(${ref}, ${literal}) > 0`
             : `${ref} ${{ lt: '<', gt: '>', eq: '=', ne: '<>' }[rule.op]} ${literal}`;
     }
+    // Only theme colours: a light wash for the background, the chart colour itself for text.
     const style = [
-        CELL_FORMAT_COLORS.includes(rule.background) && 'background:' + rule.background,
-        CELL_FORMAT_COLORS.includes(rule.text) && 'text:' + rule.text,
-        rule.bold && 'bold', rule.italic && 'italic'
-    ].filter(Boolean).join(';');
+        CELL_FORMAT_COLORS.includes(rule.background)
+            && `background-color: color-mix(in srgb, var(--vscode-charts-${rule.background}) 25%, transparent)`,
+        CELL_FORMAT_COLORS.includes(rule.text) && `color: var(--vscode-charts-${rule.text})`,
+        rule.bold && 'font-weight: bold', rule.italic && 'font-style: italic'
+    ].filter(Boolean).join('; ');
     if (!style) return { error: 'Choose a color, bold or italic.' };
     const old = existing[0];
     const fallback = old ? ' ELSE (' + sql.slice(old.start, old.exprEnd) + ')' : '';
@@ -10049,8 +10043,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             const currentVal = isModifiedCell ? modifiedCells.get(modKey) : originalVal;
             const atDefault = isCellDefault(currentVal);
             const invalidReason = invalidCells.get(modKey);
-            const style = cc.helper && cellFormatClasses(row[cc.helper]);
-            const cellClass = `${isModifiedCell ? 'cell-modified' : ''}${invalidReason ? ' cell-invalid' : ''}${style ? ' ' + style : ''}`;
+            const format = cc.helper ? cellFormatStyle(row[cc.helper]) : null;
+            const cellClass = `${isModifiedCell ? 'cell-modified' : ''}${invalidReason ? ' cell-invalid' : ''}${format?.color ? ' cf-color' : ''}`;
             const displayVal = atDefault ? defaultMarkerHtml(cc.name) : currentVal === null ? '<span class="null-value">NULL</span>' : (
                 cc.numeric
                     ? escapeHtml(formatNumberDisplay(currentVal, thousandSeparator))
@@ -10076,7 +10070,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             const cellExtraClass = (fkBtn ? ' has-fk-btn' : '') + (execBtn ? ' has-exec-btn' : '');
             const multiline = !hasValue || cc.numeric ? null : multilineCellInfo(cellToString(currentVal));
             const linesBtn = multiline ? multilineButtonHtml(multiline.lines) : '';
-            html += `<td class="${cellClass}${cellExtraClass}${multiline ? ' cell-multiline' : ''}" ${invalidReason ? `title="${escapeAttr(invalidReason)}"` : ''} data-row="${idx}" data-col="${cc.attr}" data-original="${escapeAttr(originalVal === null ? '__NULL__' : cellToString(originalVal))}">${execBtn}<span class="${spanClass}" contenteditable="false">${displayVal}</span>${linesBtn}${fkBtn}</td>`;
+            html += `<td class="${cellClass}${cellExtraClass}${multiline ? ' cell-multiline' : ''}" ${invalidReason ? `title="${escapeAttr(invalidReason)}"` : ''}${format ? ` style="${escapeAttr(format.css)}"` : ''} data-row="${idx}" data-col="${cc.attr}" data-original="${escapeAttr(originalVal === null ? '__NULL__' : cellToString(originalVal))}">${execBtn}<span class="${spanClass}" contenteditable="false">${displayVal}</span>${linesBtn}${fkBtn}</td>`;
         });
         return html + '</tr>';
     }
@@ -13754,7 +13748,7 @@ if (typeof module !== 'undefined' && module.exports) {
         pruneColumnState,
         selectListExpressions,
         cellFormatProjection,
-        cellFormatClasses,
+        cellFormatStyle,
         cellFormatOperators,
         cellFormatQuery,
         classifySelectExpression,
