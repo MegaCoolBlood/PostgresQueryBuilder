@@ -386,7 +386,9 @@ VS Code's debugger. **Debug Function** — in the context menu of a function or
 procedure of the views and, as a CodeLens, above its `CREATE` — asks for the
 statement that calls it, prefilled with a call with every parameter;
 **Debug Statement** in the editor's context menu runs the statement at the
-cursor. Execution stops at the first line of the routine; then *Continue*,
+cursor. Debugging opens the *Run and Debug* view — unless the VS Code setting
+`debug.openDebug` is `neverOpen` — and stops at the first line of the routine,
+which the editor shows at once; then *Continue*,
 *Step Over*, *Step Into* and *Step Out* work as usual, the *Variables* view shows
 arguments and locals — and can change them —, and the call stack lists every
 PL/pgSQL frame. Breakpoints set in a SQL file of the repository are honoured
