@@ -652,23 +652,10 @@ tr.row-selected td:first-child {
     font-weight: 600;
 }
 
-/* Editable cells */
-.cf-text-red { --cf-text: var(--vscode-charts-red); }
-.cf-text-orange { --cf-text: var(--vscode-charts-orange); }
-.cf-text-yellow { --cf-text: var(--vscode-charts-yellow); }
-.cf-text-green { --cf-text: var(--vscode-charts-green); }
-.cf-text-blue { --cf-text: var(--vscode-charts-blue); }
-.cf-text-purple { --cf-text: var(--vscode-charts-purple); }
-.cf-bg-red { --cf-bg: var(--vscode-charts-red); }
-.cf-bg-orange { --cf-bg: var(--vscode-charts-orange); }
-.cf-bg-yellow { --cf-bg: var(--vscode-charts-yellow); }
-.cf-bg-green { --cf-bg: var(--vscode-charts-green); }
-.cf-bg-blue { --cf-bg: var(--vscode-charts-blue); }
-.cf-bg-purple { --cf-bg: var(--vscode-charts-purple); }
-td.cf-text, td.cf-text:not(.cell-range-selected) .null-value { color: var(--cf-text); }
-td.cf-bg { background: color-mix(in srgb, var(--cf-bg) 24%, var(--c-bg)); }
-.cf-bold { font-weight: bold; }
-.cf-italic { font-style: italic; }
+/* A text colour set by conditional formatting colours the NULL marker as well,
+   and gives way to the selection colours like the cell's background does. */
+td.cf-color .null-value { color: inherit; }
+#tableBody td.cf-color.cell-range-selected { color: var(--vscode-editor-selectionForeground, inherit) !important; }
 .cell-format-rule {
     display: flex;
     flex-wrap: wrap;
@@ -678,6 +665,7 @@ td.cf-bg { background: color-mix(in srgb, var(--cf-bg) 24%, var(--c-bg)); }
 }
 .cell-format-rule input[type="text"] { width: 10ch; }
 
+/* Editable cells */
 td.cell-modified {
     background: color-mix(in srgb, var(--c-warning) 25%, transparent) !important;
     outline: 1px solid color-mix(in srgb, var(--c-warning) 60%, transparent);

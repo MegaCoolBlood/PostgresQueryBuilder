@@ -2,7 +2,7 @@
 
 ## 4.3.0
 
-- **Highlight overdue timestamps and other values in the Data Viewer:** A past appointment used to look just like a future one. Right-click its timestamp column, choose *Conditional Formatting* and *Before current timestamp*, pick a background color, then choose *Apply* and *Run*. The rule stays in the `SELECT` when you copy or bookmark it. You can also write it yourself: `CASE WHEN starts_at < CURRENT_TIMESTAMP THEN 'background:red' END AS format_start_date` styles the result column `start_date`. The grid hides the matching helper; raw exports include it. A `NULL` helper leaves the cell unstyled.
+- **Highlight overdue timestamps and other values in the Data Viewer:** A past appointment used to look just like a future one. Right-click its timestamp column, choose *Conditional Formatting* and *Before current timestamp*, pick a *Background* or *Text* color, then choose *Apply* and *Run*. No value needs to be typed. The rule is part of the `SELECT`, so it stays when you copy, bookmark or save the query. A helper column named `format_` plus a result column's name holds CSS for that column's cells: `CASE WHEN starts_at < CURRENT_TIMESTAMP THEN 'color: var(--vscode-charts-red)' END AS format_start_date` shows a past `start_date` in red. The grid applies the CSS as written and hides the helper; raw exports include it. A `NULL` helper leaves the cell unstyled. The dialog offers only formats that follow the color theme: red, orange, yellow, green, blue and purple from the theme's chart colors for background and text, plus bold and italic. Selected and edited cells keep their markers.
 
 ## 4.2.0
 

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 
 const {
     cellFormatProjection,
-    cellFormatClasses,
+    cellFormatStyle,
     cellFormatQuery,
     stripTrailingLimitOffset,
     parseSqlForWhere,
@@ -74,21 +74,21 @@ test('timestamp formatting compares the source, preserving the alias, CTE, param
         + "(SELECT 'from, when') AS note";
     const suffix = ' -- keep this\nFROM q ORDER BY 1;';
     const result = cellFormatQuery(prefix + suffix, column, [column, { name: 'note' }], { op: 'past', background: 'orange' });
-    assert.equal(result.sql, prefix + ', CASE WHEN q.starts_at < CURRENT_TIMESTAMP THEN \'background:orange\' END AS "format_Start Date"' + suffix);
+    assert.equal(result.sql, prefix + ', CASE WHEN q.starts_at < CURRENT_TIMESTAMP THEN \'background-color: color-mix(in srgb, var(--vscode-charts-orange) 25%, transparent)\' END AS "format_Start Date"' + suffix);
 });
 
 test('adding a formatting rule to a wildcard result keeps the old SQL rule as the fallback', () => {
     const deadline = { name: 'deadline', dataType: 'timestamptz' };
-    const old = "CASE WHEN a.deadline IS NULL THEN 'italic' END";
+    const old = "CASE WHEN a.deadline IS NULL THEN 'font-style: italic' END";
     const result = cellFormatQuery(`SELECT a.*, ${old} AS format_deadline FROM appointments a`,
         deadline, [deadline, { name: 'format_deadline' }], { op: 'past', background: 'red', bold: true });
-    assert.equal(result.sql, `SELECT a.*, CASE WHEN a.deadline < CURRENT_TIMESTAMP THEN 'background:red;bold' ELSE (${old}) END AS format_deadline FROM appointments a`);
+    assert.equal(result.sql, `SELECT a.*, CASE WHEN a.deadline < CURRENT_TIMESTAMP THEN 'background-color: color-mix(in srgb, var(--vscode-charts-red) 25%, transparent); font-weight: bold' ELSE (${old}) END AS format_deadline FROM appointments a`);
 });
 
 test('the formatting dialog quotes comparison text and declines ambiguous or unsafe rewrites', () => {
     const column = { name: 'label', dataType: 'text' };
     const build = (sql: string, raw = [column]) => cellFormatQuery(sql, column, raw, { op: 'eq', value: "O'Brien", text: 'blue' });
-    assert.equal(build('SELECT label FROM t').sql, "SELECT label, CASE WHEN label = 'O''Brien' THEN 'text:blue' END AS format_label FROM t");
+    assert.equal(build('SELECT label FROM t').sql, "SELECT label, CASE WHEN label = 'O''Brien' THEN 'color: var(--vscode-charts-blue)' END AS format_label FROM t");
     for (const sql of ['SELECT label FROM a UNION SELECT label FROM b', 'SELECT label FROM a; SELECT label FROM b',
         'SELECT random() AS label FROM a']) {
         assert.ok(build(sql).error);
@@ -97,20 +97,32 @@ test('the formatting dialog quotes comparison text and declines ambiguous or uns
     assert.ok(cellFormatQuery('SELECT label FROM a', column, [column], { op: 'past', background: 'red' }).error);
 });
 
-test('the grid hides only unique companions and applies only allowlisted styles from the same row', () => {
+test('the formatting dialog writes only theme colours, so a colour outside the palette adds no rule', () => {
+    const column = { name: 'label', dataType: 'text' };
+    for (const colour of ['black', '#ff0000', 'red; position: fixed']) {
+        assert.ok(cellFormatQuery('SELECT label FROM t', column, [column], { op: 'null', background: colour, text: colour }).error);
+    }
+});
+
+test('the grid hides only unique companions and applies the CSS of the same row as written', () => {
     const raw = ['format_deadline', 'format_orphan', 'deadline', 'x', 'x_2', 'format_x', 'format_format_deadline']
         .map(name => name === 'x_2' ? { name, originalName: 'x' } : { name });
     const { columns, helpers } = cellFormatProjection(raw);
     assert.deepEqual(columns.map((c: { name: string }) => c.name),
         ['format_orphan', 'deadline', 'x', 'x_2', 'format_x', 'format_format_deadline']);
     const rows = [
-        { deadline: '2000-01-01', format_deadline: 'background:orange;text:red;bold;italic' },
+        { deadline: '2000-01-01', format_deadline: ' background-color: orange; COLOR: red ' },
+        { deadline: '2001-01-01', format_deadline: 'background-color: orange; font-weight: bold' },
         { deadline: '2100-01-01', format_deadline: null },
-        { deadline: null, format_deadline: 'background:url(x);cell-modified' }
+        { deadline: null, format_deadline: '  ' },
+        { deadline: null, format_deadline: 42 }
     ];
     const helper: 'format_deadline' = helpers.get('deadline');
-    assert.deepEqual(rows.map(row => cellFormatClasses(row[helper])),
-        ['cf-bg cf-bg-orange cf-text cf-text-red cf-bold cf-italic', '', '']);
+    assert.deepEqual(rows.map(row => cellFormatStyle(row[helper])), [
+        { css: 'background-color: orange; COLOR: red', color: true },
+        { css: 'background-color: orange; font-weight: bold', color: false },
+        null, null, null
+    ]);
     assert.equal(raw[0].name, 'format_deadline');
 });
 
