@@ -414,26 +414,31 @@ column as a tooltip. Only the rows in view are drawn, so even tens of
 thousands of loaded rows scroll, sort and filter without delay; selecting,
 copying and filling still cover every row.
 
-**Conditional formatting.** Right-click a column header and choose **Conditional
-Formatting**. For example, on `balance`, choose **Less than**, enter `0`, select
-**Red** for the text and tick **Bold**. **Apply** styles the loaded cells
-immediately, without running the query. Rules can compare numbers (including
-an inclusive range), match case-sensitive text, or check for `NULL`. Each can
-set the text or background to a theme color and use bold or italic type.
-**Move Up** changes priority: the first match for a column wins.
-
-The rules are ordinary SQL comment lines at the start of the query. Bookmark
-the query or copy it to a SQL file to keep them. For example:
+**Conditional formatting.** To highlight past appointments, right-click the
+timestamp column, choose **Conditional Formatting** → **Before current timestamp**,
+pick **Orange** for **Background**, then choose **Apply** and **Run**. No value
+needs to be typed: PostgreSQL compares the timestamp to `CURRENT_TIMESTAMP`.
+The dialog writes ordinary SQL that you can edit, bookmark or save in a file:
 
 ```sql
--- @cell-format {"column":"balance","op":"lt","value":0,"style":{"text":"red","bold":true}}
-SELECT account_id, amount_due AS balance FROM accounts;
+SELECT starts_at AS start_date,
+       CASE WHEN starts_at < CURRENT_TIMESTAMP THEN 'background:orange' END AS format_start_date
+FROM appointments;
 ```
 
-Rules follow the **output name**, not the column position. Reordering the
-columns keeps the rule; changing the alias means the rule needs the new name.
-Formatting changes neither the stored values nor exported data. To clear a
-column's formatting, remove its rules in the dialog and choose **Apply**.
+The helper's suffix matches the **output name** (`start_date`); the condition
+uses the source column (`starts_at`). You can write any PostgreSQL expression
+for the helper, including a `CASE` with several `WHEN` branches. The first true
+branch wins. A `NULL` helper leaves the cell unstyled. Combine directives with
+semicolons, e.g. `background:orange;text:red;bold;italic`. Both color directives
+accept `red`, `orange`, `yellow`, `green`, `blue` or `purple` from the theme.
+Unrecognized directives are ignored, never treated as CSS.
+
+The grid hides a helper only if it and its target have unique SQL output names
+and the target is visible. Grid copies use visible columns; exports include the
+raw helper column and its values. To clear formatting, remove the helper from
+the `SELECT` and run it again. A run or refresh reevaluates the rules, not a local
+cell edit. If the dialog cannot safely rewrite a query, edit its SQL directly.
 
 **Auto refresh**, the drop-down with the circular-arrow icon at the right of the
 toolbar, runs the query again every 1 s, 5 s, 10 s, 30 s, 1 min, 5 min or at a

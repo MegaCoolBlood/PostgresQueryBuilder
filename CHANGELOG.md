@@ -2,7 +2,7 @@
 
 ## 4.3.0
 
-- **Highlight values in the Data Viewer:** Negative balances, missing values or a particular status used to look like every other cell. Right-click a column header and choose *Conditional Formatting* to set a theme-aware text or background color, bold or italic for matching values. Rules are checked in order and the first match wins. *Apply* updates the grid without running the query and writes the rules into `-- @cell-format` comments above the `SELECT`, so copying or bookmarking the query keeps its formatting. The data and exports stay unchanged.
+- **Highlight overdue timestamps and other values in the Data Viewer:** A past appointment used to look just like a future one. Right-click its timestamp column, choose *Conditional Formatting* and *Before current timestamp*, pick a background color, then choose *Apply* and *Run*. The rule stays in the `SELECT` when you copy or bookmark it. You can also write it yourself: `CASE WHEN starts_at < CURRENT_TIMESTAMP THEN 'background:red' END AS format_start_date` styles the result column `start_date`. The grid hides the matching helper; raw exports include it. A `NULL` helper leaves the cell unstyled.
 
 ## 4.2.0
 
