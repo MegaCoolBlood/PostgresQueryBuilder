@@ -3963,6 +3963,127 @@ function renameSelectColumn(sql, target, newName, formatIdent, isReservedWord) {
     return { sql: applyTextEdits(source, [edit].concat(orderBy)) };
 }
 
+// Formatting companions are ordinary PostgreSQL results. Match SQL output names,
+// not the display keys the host assigns to duplicate fields.
+function cellFormatProjection(raw) {
+    const names = new Map();
+    for (const col of raw) {
+        const name = col.originalName ?? col.name;
+        names.set(name, names.has(name) ? null : col);
+    }
+    const helpers = new Map();
+    const hidden = new Set();
+    const companions = [...names.keys()].filter(n => n.startsWith('format_')).sort((a, b) => a.length - b.length);
+    for (const name of companions) {
+        const target = names.get(name.slice(7));
+        const helper = names.get(name);
+        if (target && helper && !hidden.has(target.name)) {
+            helpers.set(target.name, helper.name);
+            hidden.add(helper.name);
+        }
+    }
+    return { columns: raw.filter(c => !hidden.has(c.name)), helpers };
+}
+
+const CELL_FORMAT_COLORS = ['red', 'orange', 'yellow', 'green', 'blue', 'purple'];
+
+function cellFormatClasses(value) {
+    if (typeof value !== 'string') return '';
+    const classes = [];
+    for (const part of value.toLowerCase().split(';')) {
+        const token = part.trim();
+        if (token === 'bold' || token === 'italic') classes.push('cf-' + token);
+        const color = /^(background|text):\s*([a-z]+)$/.exec(token);
+        if (color && CELL_FORMAT_COLORS.includes(color[2])) {
+            const base = color[1] === 'text' ? 'cf-text' : 'cf-bg';
+            classes.push(base, base + '-' + color[2]);
+        }
+    }
+    return classes.join(' ');
+}
+
+function cellFormatOperators(dataType) {
+    const type = String(dataType || '').toLowerCase();
+    let ops = [];
+    if (/^(date|timestamp(?:tz)?(?: with(?:out)? time zone)?)$/.test(type)) {
+        ops = [['past', 'Before current timestamp'], ['future', 'After current timestamp'],
+            ['lt', 'Before date or time'], ['gt', 'After date or time']];
+    } else if (GROUPING_NUMERIC_TYPES.has(type) || type === 'money') {
+        ops = [['lt', 'Less than'], ['gt', 'Greater than'], ['eq', 'Equals'], ['ne', 'Does not equal']];
+    } else if (['text', 'varchar', 'character varying', 'char', 'character', 'bpchar', 'name', 'citext'].includes(type)) {
+        ops = [['eq', 'Equals'], ['ne', 'Does not equal'], ['contains', 'Contains']];
+    }
+    return ops.concat([['null', 'Is NULL'], ['notNull', 'Is not NULL']]);
+}
+
+function cellFormatQuery(sql, column, raw, rule, options) {
+    const name = column.name;
+    const helper = 'format_' + name;
+    const unique = raw.filter(c => (c.originalName ?? c.name) === name);
+    if (unique.length !== 1 || unique[0].name !== name) {
+        return { error: 'Give the target a unique SQL alias before adding formatting.' };
+    }
+    if (new TextEncoder().encode(helper).length > 63) {
+        return { error: 'Use a shorter alias so the formatting column name fits in 63 bytes.' };
+    }
+    const formatIdent = options?.formatIdent || defaultGroupingIdent;
+    const masked = maskSqlStructure(sql);
+    const range = findSelectListRange(masked);
+    const items = range && splitSelectItems(masked, range);
+    const unsupported = { error: 'Cannot safely change this SELECT. Edit the formatting expression in the query bar instead.' };
+    if (!items || range.tokens.some(t => t.depth === 0 && (['union', 'intersect', 'except', 'into'].includes(t.lower)
+        || (t.text === ';' && masked.slice(t.end).trim())))) return unsupported;
+    const reserved = options?.isReservedWord || (word => SELECT_ITEM_NON_ALIAS_WORDS.has(word));
+    const analyzed = items.map(item => analyzeSelectItem(sql, masked, item, reserved));
+    const named = analyzed.filter(i => i.name === name);
+    const existing = analyzed.filter(i => i.name === helper);
+    const helperCount = raw.filter(c => (c.originalName ?? c.name) === helper).length;
+    if (named.length > 1 || existing.length > 1 || existing.length !== helperCount) return unsupported;
+    let ref;
+    if (named.length) {
+        const item = named[0];
+        // Re-evaluating a computed expression (random(), nextval(), ...) could
+        // style a different value. A subquery can expose it as a stable column.
+        if (!new RegExp(`^${SQL_IDENT_MASKED}(?:\\s*\\.\\s*${SQL_IDENT_MASKED})*$`).test(masked.slice(item.start, item.exprEnd))) {
+            return { error: 'For a computed value, select it from a subquery or write the formatting expression in SQL.' };
+        }
+        ref = sql.slice(item.start, item.exprEnd);
+    } else {
+        const stars = analyzed.filter(i => i.wildcard);
+        if (stars.length !== 1) return unsupported;
+        const star = stars[0];
+        const index = raw.indexOf(unique[0]);
+        const start = analyzed.indexOf(star);
+        if (index < start || index >= raw.length - (analyzed.length - start - 1)) return unsupported;
+        ref = (star.qualifier ? star.qualifier + '.' : '') + formatIdent(name);
+    }
+    if (!cellFormatOperators(column.dataType).some(([op]) => op === rule.op)) return { error: 'Choose a condition for this column type.' };
+    let predicate;
+    if (rule.op === 'past' || rule.op === 'future') predicate = `${ref} ${rule.op === 'past' ? '<' : '>'} CURRENT_TIMESTAMP`;
+    else if (rule.op === 'null' || rule.op === 'notNull') predicate = `${ref} IS ${rule.op === 'null' ? '' : 'NOT '}NULL`;
+    else {
+        const value = String(rule.value ?? '');
+        if (!value && rule.op !== 'eq' && rule.op !== 'ne') return { error: 'Enter a comparison value.' };
+        if ((GROUPING_NUMERIC_TYPES.has(column.dataType) || column.dataType === 'money')
+            && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) return { error: 'Enter a number.' };
+        const literal = value.includes('\\') ? `E'${escapeSqlString(value.replace(/\\/g, '\\\\'))}'` : `'${escapeSqlString(value)}'`;
+        predicate = rule.op === 'contains' ? `strpos(${ref}, ${literal}) > 0`
+            : `${ref} ${{ lt: '<', gt: '>', eq: '=', ne: '<>' }[rule.op]} ${literal}`;
+    }
+    const style = [
+        CELL_FORMAT_COLORS.includes(rule.background) && 'background:' + rule.background,
+        CELL_FORMAT_COLORS.includes(rule.text) && 'text:' + rule.text,
+        rule.bold && 'bold', rule.italic && 'italic'
+    ].filter(Boolean).join(';');
+    if (!style) return { error: 'Choose a color, bold or italic.' };
+    const old = existing[0];
+    const fallback = old ? ' ELSE (' + sql.slice(old.start, old.exprEnd) + ')' : '';
+    const expression = `CASE WHEN ${predicate} THEN '${style}'${fallback} END AS ${formatIdent(helper)}`;
+    const end = items[items.length - 1].end;
+    return { sql: old ? sql.slice(0, old.start) + expression + sql.slice(old.end)
+        : sql.slice(0, end) + ', ' + expression + sql.slice(end) };
+}
+
 // --- Grouping from the column header ------------------------------------------
 // The column header menu groups the result by a column or aggregates one by
 // rewriting the SELECT of the query bar. Rules:
@@ -4921,102 +5042,6 @@ function compareNumericText(a, b) {
     return pa.neg ? -mag : mag;
 }
 
-const CELL_FORMAT_OPS = new Map([
-    ['equals', 'Text equals'], ['contains', 'Text contains'], ['eq', 'Number equals'],
-    ['lt', 'Less than'], ['lte', 'At most'], ['gt', 'Greater than'], ['gte', 'At least'],
-    ['between', 'Between (inclusive)'], ['null', 'Is NULL'], ['notNull', 'Is not NULL']
-]);
-const CELL_FORMAT_COLORS = ['red', 'orange', 'yellow', 'green', 'blue', 'purple'];
-
-// Only the leading header is metadata. Never interpret text in a literal, a
-// nested query or another statement as a rule of this SELECT.
-function splitCellFormatSql(sql) {
-    const header = /^(?:[ \t\r\n]*--[ \t]+@cell-format\b[^\r\n]*(?:\r\n|[\n\r]|$))+/.exec(sql)?.[0] || '';
-    return { header, body: sql.slice(header.length) };
-}
-
-function withCellFormatHeader(sql, source) {
-    return splitCellFormatSql(source).header + splitCellFormatSql(sql).body;
-}
-
-function isFormatNumber(value) {
-    return (typeof value === 'string' || typeof value === 'number')
-        && (parseDecimalText(value) !== null || (typeof value === 'number' && Number.isFinite(value)));
-}
-
-function cellFormatRuleError(rule) {
-    if (!rule || typeof rule.column !== 'string' || !rule.column) return 'Specify an output column name.';
-    if (!CELL_FORMAT_OPS.has(rule.op)) return 'Choose a supported condition.';
-    if (rule.op === 'equals' || rule.op === 'contains') {
-        if (typeof rule.value !== 'string') return 'Enter a text value.';
-    } else if (rule.op !== 'null' && rule.op !== 'notNull') {
-        if (!isFormatNumber(rule.value)) return 'Enter a decimal number.';
-        if (rule.op === 'between' && (!isFormatNumber(rule.max) || compareNumericText(rule.value, rule.max) > 0)) {
-            return 'Enter an upper bound at least as large as the lower bound.';
-        }
-    }
-    const s = rule.style;
-    if (!s || typeof s !== 'object' || Array.isArray(s)) return 'Choose a cell style.';
-    for (const key of Object.keys(s)) {
-        if (key === 'text' || key === 'background') {
-            if (!CELL_FORMAT_COLORS.includes(s[key])) return 'Choose a supported theme color.';
-        } else if (!['bold', 'italic'].includes(key) || typeof s[key] !== 'boolean') {
-            return 'Unsupported cell style.';
-        }
-    }
-    return s.bold || s.italic || s.text || s.background ? '' : 'Choose at least one style.';
-}
-
-function readCellFormatRules(header) {
-    const rules = [];
-    for (const [i, line] of header.split(/\r\n|[\r\n]/).entries()) {
-        if (!line.trim()) continue;
-        const prefix = `Conditional formatting, line ${i + 1}: `;
-        let rule;
-        try {
-            rule = JSON.parse(line.replace(/^[ \t]*--[ \t]+@cell-format\b/, ''));
-        } catch (err) {
-            throw new Error(prefix + err.message);
-        }
-        const error = cellFormatRuleError(rule);
-        if (error) throw new Error(prefix + error);
-        rules.push(rule);
-    }
-    return rules;
-}
-
-function writeColumnFormats(sql, column, replacements) {
-    const { header, body } = splitCellFormatSql(sql);
-    const rules = readCellFormatRules(header).filter(r => r.column !== column).concat(replacements);
-    const newline = sql.includes('\r\n') ? '\r\n' : '\n';
-    return rules.map(rule => '-- @cell-format ' + JSON.stringify(rule) + newline).join('') + body;
-}
-
-function cellFormatClasses(rules, value) {
-    if (!rules || value === undefined || isCellDefault(value)) return '';
-    const rule = rules.find(r => {
-        if (r.op === 'null') return value === null;
-        if (value === null) return false;
-        if (r.op === 'notNull') return true;
-        if (r.op === 'equals') return cellToString(value) === r.value;
-        if (r.op === 'contains') return cellToString(value).includes(r.value);
-        if (!isFormatNumber(value)) return false;
-        const cmp = compareNumericText(value, r.value);
-        switch (r.op) {
-            case 'eq': return cmp === 0;
-            case 'lt': return cmp < 0;
-            case 'lte': return cmp <= 0;
-            case 'gt': return cmp > 0;
-            case 'gte': return cmp >= 0;
-            case 'between': return cmp >= 0 && compareNumericText(value, r.max) <= 0;
-        }
-    });
-    if (!rule) return '';
-    const s = rule.style;
-    return (s.text ? ' cf-text cf-text-' + s.text : '') + (s.background ? ' cf-bg cf-bg-' + s.background : '')
-        + (s.bold ? ' cf-bold' : '') + (s.italic ? ' cf-italic' : '');
-}
-
 // Normalize a raw edited cell value into the canonical string stored in the
 // change set. Numeric columns are trimmed and reformatted; text columns keep
 // their leading/trailing whitespace so that values with significant spaces
@@ -5655,7 +5680,7 @@ const UNCARRIED_SQL_CLAUSES = [
 // clauses that follow verbatim, its WHERE and its ORDER BY. Anything that
 // cannot be carried over safely yields null.
 function parseSelectChain(sql) {
-    const raw = splitCellFormatSql(String(sql || '')).body.trim().replace(/;\s*$/, '');
+    const raw = String(sql || '').trim().replace(/;\s*$/, '');
     if (!/^SELECT\s/i.test(raw) || hasSqlComment(raw)) return null;
     const ident = '(?:"(?:[^"]|"")+"|[A-Za-z_][\\w$]*)';
     const fromRe = new RegExp(`^(${ident}(?:\\s*\\.\\s*${ident})?)(?:\\s+AS)?\\s+(${ident})$`, 'i');
@@ -5809,6 +5834,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const vscode = acquireVsCodeApi();
 
     let columns = [];
+    let resultColumns = [];
+    let exportColumns = [];
+    let formatHelpers = new Map();
+    function setResultColumns(raw) {
+        resultColumns = raw;
+        const projection = cellFormatProjection(raw);
+        columns = projection.columns;
+        formatHelpers = projection.helpers;
+    }
     let primaryKeys = [];
     let foreignKeys = []; // [{column, refSchema, refTable, refColumn}]
     let columnDefaults = []; // [{column, defaultExpression, isIdentity, isGenerated}]
@@ -5868,6 +5902,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // `:name` placeholders, while the query bar shows the substituted SQL.
     let savedQueryId = '';
     let savedQueryTemplate = '';
+    let savedQueryExpansion = '';
     let savedQueryParameters = [];
     let savedQueryValues = {};
     // True while the initial parameter prompt of a saved query is open.
@@ -5919,8 +5954,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // The query, as the query bar showed it, whose rows are on screen; '' while
     // nothing has run. When the query bar shows another query, a hint says so.
     let lastRunSql = '';
-    let activeFormatHeader = '';
-    const formatRulesByColumn = new Map();
     // The run on its way ({ loadId, previous }): should it bring no rows, the
     // rows on screen still show `previous`.
     let pendingRunCheck = null;
@@ -6415,22 +6448,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // The query bar text may have changed (typing, undo, a rewrite): update the
     // stale-data hint and let the Query Builder tab read the new text.
     function queryTextChanged() {
-        const { header } = splitCellFormatSql(queryInput.value);
-        if (header !== activeFormatHeader) {
-            activeFormatHeader = header;
-            formatRulesByColumn.clear();
-            const warning = document.getElementById('cellFormatWarning');
-            warning.textContent = '';
-            try {
-                for (const rule of readCellFormatRules(header)) {
-                    if (!formatRulesByColumn.has(rule.column)) formatRulesByColumn.set(rule.column, []);
-                    formatRulesByColumn.get(rule.column).push(rule);
-                }
-            } catch (err) {
-                warning.textContent = err.message;
-            }
-            if (renderPlan.length) renderWindow(true);
-        }
         updateStaleHint();
         if (activeViewTab === 'builder' && queryInput.value !== builderSyncedSql) scheduleBuilderRead();
     }
@@ -8204,7 +8221,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // the header right away so the grid structure and the "Constraints"
         // editor become usable while data is still loading.
         const wasDefaultQuery = isDefaultQueryText(queryInput.value);
-        columns = msg.columns || [];
+        setResultColumns(msg.columns || []);
         pruneStateOfRemovedColumns();
         applyCapabilities(msg.capabilities);
         adoptSourceTable(msg);
@@ -8212,7 +8229,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // Now that the columns are known, refresh an untouched default query so
         // it lists all columns explicitly instead of the `*` placeholder.
         if (wasDefaultQuery) {
-            rewriteQueryTextKeepingRun(withCellFormatHeader(getDefaultQuery(), queryInput.value));
+            rewriteQueryTextKeepingRun(getDefaultQuery());
         }
     }
 
@@ -8278,8 +8295,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         } else {
             allRows = allRows.concat(incoming);
         }
-        columns = msg.columns || columns;
-        if (msg.columns) pruneStateOfRemovedColumns();
+        if (msg.columns) {
+            setResultColumns(msg.columns);
+            pruneStateOfRemovedColumns();
+        }
+        exportColumns = resultColumns;
         if (!isAppend) {
             // The rows of the run on its way have come.
             if (!auto) pendingRunCheck = null;
@@ -8477,15 +8497,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function runQuery() {
         const raw = queryInput.value.trim();
         if (!raw) return;
-        if (!splitCellFormatSql(raw).body.trim()) {
-            showError('Add a query below the conditional formatting rules.');
-            return;
-        }
         // A Shift+Ctrl+A on the rows on screen gives way to the new query.
         pendingSelectAll = null;
         // A bookmarked query shown with its placeholders asks through its own form.
-        if (savedQueryParameters.length && savedQueryTemplate && !queryDiffersFromRun(raw, savedQueryTemplate)
-            && placeholderNames(raw).length > 0) {
+        if (usesBookmarkParameters(raw)) {
             openQueryParamsDialog(false);
             return;
         }
@@ -8516,8 +8531,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // Run `raw`, which the query bar shows as `shownSql` (with its placeholders).
     function startRun(shownSql, raw) {
-        const historySql = raw;
-        raw = splitCellFormatSql(raw).body;
         const stripped = stripTrailingLimitOffset(raw);
         currentSql = stripped.base;
         userPaged = stripped.hadLimit;
@@ -8552,7 +8565,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             wantTotal,
             loadId: latestLoadId,
             // The statement as it ran, for the Select History.
-            historySql
+            historySql: raw
         });
     }
 
@@ -8618,7 +8631,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const text = queryInput.value;
         builderSyncedSql = text;
         builderPendingRead = null;
-        const state = text.trim() ? readBuilderState(splitCellFormatSql(text).body) : emptyBuilderState();
+        const state = text.trim() ? readBuilderState(text) : emptyBuilderState();
         if (!state) {
             showBuilderMessage('This statement is not a SELECT the Query Builder can show — edit it in the query bar.');
             return;
@@ -8746,7 +8759,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // Write the builder's SQL, already formatted by the host, into the query
     // bar as one undoable step; it does not run.
     function writeBuilderSql(sql) {
-        sql = withCellFormatHeader(sql, queryInput.value);
         if (sql === queryInput.value) return;
         queryInput.value = sql;
         builderSyncedSql = queryInput.value;
@@ -8758,7 +8770,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // current table.
     function isDefaultQueryText(sql) {
         if (!table) return false;
-        return collapseSqlWhitespace(splitCellFormatSql(String(sql || '')).body).trim().toLowerCase()
+        return collapseSqlWhitespace(String(sql || '')).trim().toLowerCase()
             === collapseSqlWhitespace(getDefaultQuery()).trim().toLowerCase();
     }
 
@@ -8927,11 +8939,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // bar of a table view gets the default query in the new order.
     function moveColumn(fromCol, toCol) {
         if (!fromCol || !toCol || fromCol === toCol) return;
-        const fromIndex = columns.findIndex(c => c.name === fromCol);
-        const toIndex = columns.findIndex(c => c.name === toCol);
+        const fromIndex = resultColumns.findIndex(c => c.name === fromCol);
+        const toIndex = resultColumns.findIndex(c => c.name === toCol);
         if (fromIndex < 0 || toIndex < 0) return;
         const before = groupingColumns();
-        columns = reorderColumns(columns, fromIndex, toIndex);
+        setResultColumns(reorderColumns(resultColumns, fromIndex, toIndex));
         renderTable();
         const current = (queryInput.value || '').trim();
         const reordered = columnMoveQuery(current, fromIndex, toIndex, before, groupingOptions());
@@ -9467,7 +9479,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // The result columns as the grouping rewrites need them to spell out a `*`.
     function groupingColumns() {
-        return columns.map(c => {
+        return resultColumns.map(c => {
             const source = (caps.columnSources || {})[c.name] || {};
             return { name: c.name, qualifier: source.qualifier, sourceColumn: source.sourceColumn };
         });
@@ -9545,7 +9557,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                         { command: 'openRelatedJoin' },
                         relatedJoinPayload(rel, source.schema, source.table, baseSql, {
                             columnOf: name => (caps.columnSources[name] || {}).sourceColumn || name,
-                            columns: columns.map(c => c.name)
+                            columns: resultColumns.map(c => c.name)
                         })
                     ));
                 }
@@ -9935,7 +9947,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             cols: columns.map(col => ({
                 name: col.name,
                 attr: escapeAttr(col.name),
-                formats: formatRulesByColumn.get(col.name),
+                helper: formatHelpers.get(col.name),
                 numeric: getColumnFilterType(col.dataType) === 'numeric',
                 editable: isColumnEditable(col.name),
                 fk: foreignKeys.find(f => f.column === col.name),
@@ -9984,7 +9996,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         cellContext.cols.forEach(cc => {
             const val = row[cc.name] || '';
             const invalid = invalidCells.get(`ins:${iIdx}:${cc.name}`);
-            html += `<td class="editable-cell${cellFormatClasses(cc.formats, row[cc.name])}${invalid ? ' cell-invalid' : ''}" ${invalid ? `title="${escapeAttr(invalid)}"` : ''} contenteditable="false" data-insert="${iIdx}" data-col="${cc.attr}">${escapeHtml(val)}</td>`;
+            html += `<td class="editable-cell${invalid ? ' cell-invalid' : ''}" ${invalid ? `title="${escapeAttr(invalid)}"` : ''} contenteditable="false" data-insert="${iIdx}" data-col="${cc.attr}">${escapeHtml(val)}</td>`;
         });
         return html + '</tr>';
     }
@@ -10000,7 +10012,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             const val = row[cc.name] !== null && row[cc.name] !== undefined ? cellToString(row[cc.name]) : '';
             const invalid = invalidCells.get(`dup:${dIdx}:${cc.name}`);
             const content = atDefault ? defaultMarkerHtml(cc.name) : escapeHtml(val);
-            html += `<td class="editable-cell${cellFormatClasses(cc.formats, atDefault ? CELL_DEFAULT : row[cc.name])}${invalid ? ' cell-invalid' : ''}" ${invalid ? `title="${escapeAttr(invalid)}"` : ''} contenteditable="false" data-dup="${dIdx}" data-col="${cc.attr}">${content}</td>`;
+            html += `<td class="editable-cell${invalid ? ' cell-invalid' : ''}" ${invalid ? `title="${escapeAttr(invalid)}"` : ''} contenteditable="false" data-dup="${dIdx}" data-col="${cc.attr}">${content}</td>`;
         });
         return html + '</tr>';
     }
@@ -10037,7 +10049,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             const currentVal = isModifiedCell ? modifiedCells.get(modKey) : originalVal;
             const atDefault = isCellDefault(currentVal);
             const invalidReason = invalidCells.get(modKey);
-            const cellClass = `${isModifiedCell ? 'cell-modified' : ''}${invalidReason ? ' cell-invalid' : ''}${cellFormatClasses(cc.formats, currentVal)}`;
+            const style = cc.helper && cellFormatClasses(row[cc.helper]);
+            const cellClass = `${isModifiedCell ? 'cell-modified' : ''}${invalidReason ? ' cell-invalid' : ''}${style ? ' ' + style : ''}`;
             const displayVal = atDefault ? defaultMarkerHtml(cc.name) : currentVal === null ? '<span class="null-value">NULL</span>' : (
                 cc.numeric
                     ? escapeHtml(formatNumberDisplay(currentVal, thousandSeparator))
@@ -10394,7 +10407,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // because they emptied a previously non-null cell -> we treat empty
         // as NULL on commit, so the display should reflect that).
         const finalValue = modifiedCells.has(modKey) ? modifiedCells.get(modKey) : original;
-        updateCellFormat(td, colName, finalValue);
         if (finalValue === null) {
             span.innerHTML = '<span class="null-value">NULL</span>';
         }
@@ -10426,7 +10438,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             }
         }
         checkCellValue(td, `${idxAttr === 'data-insert' ? 'ins' : 'dup'}:${idx}:${colName}`, value);
-        updateCellFormat(td, colName, defaults && defaults.has(colName) ? CELL_DEFAULT : value);
         updateChangeIndicator();
         recordEditHistory();
     }
@@ -10867,7 +10878,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const sql = (queryInput.value || '').trim() || getDefaultQuery();
         return renameSelectColumn(
             sql,
-            { name: colName, index: columns.findIndex(c => c.name === colName), columns: columns.map(c => c.name) },
+            { name: colName, index: resultColumns.findIndex(c => c.name === colName), columns: resultColumns.map(c => c.name) },
             newName,
             formatIdentifier,
             word => POSTGRES_RESERVED_KEYWORDS.has(word)
@@ -11147,6 +11158,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // distance from the top of the view is kept.
     function captureGridViewState() {
         const keyColumns = refreshIdentityColumns(primaryKeys, caps.tables, allRows[0]);
+        if (!keyColumns.length && formatHelpers.size) keyColumns.push(...columns.map(c => c.name));
         const loadedRow = (index) => (index !== null && index !== undefined && allRows[index]
             ? { key: rowIdentityKey(allRows[index], keyColumns), index }
             : null);
@@ -11461,6 +11473,77 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         });
     }
 
+    const formatOverlay = document.getElementById('cellFormatOverlay');
+    const formatOperator = document.getElementById('cellFormatOperator');
+    const formatValue = document.getElementById('cellFormatValue');
+    const formatBackground = document.getElementById('cellFormatBackground');
+    const formatText = document.getElementById('cellFormatText');
+    const formatBold = document.getElementById('cellFormatBold');
+    const formatItalic = document.getElementById('cellFormatItalic');
+    const formatError = document.getElementById('cellFormatError');
+    let formatColumn;
+    let formatPicker;
+
+    function updateFormatOperand() {
+        if (formatPicker) formatPicker.destroy();
+        formatPicker = null;
+        const hasValue = !['past', 'future', 'null', 'notNull'].includes(formatOperator.value);
+        document.getElementById('cellFormatOperand').hidden = !hasValue;
+        const kind = filterPickerKind(formatColumn);
+        if (hasValue && kind && window.DateTimePicker) {
+            formatPicker = window.DateTimePicker.attachDateTimePicker(formatValue, { kind });
+        }
+    }
+
+    function openCellFormatDialog(name) {
+        formatColumn = columns.find(c => c.name === name);
+        document.getElementById('cellFormatTitle').textContent = 'Conditional Formatting: ' + name;
+        formatOperator.replaceChildren(...cellFormatOperators(formatColumn.dataType).map(([v, label]) => new Option(label, v)));
+        for (const select of [formatBackground, formatText]) {
+            select.replaceChildren(new Option('None', ''), ...CELL_FORMAT_COLORS.map(c => new Option(c[0].toUpperCase() + c.slice(1), c)));
+        }
+        formatBackground.value = 'red';
+        formatBold.checked = formatItalic.checked = false;
+        formatValue.value = formatError.textContent = '';
+        updateFormatOperand();
+        formatOverlay.style.display = 'flex';
+        formatOperator.focus();
+    }
+
+    function closeCellFormatDialog() {
+        if (formatPicker) formatPicker.destroy();
+        formatPicker = null;
+        formatOverlay.style.display = 'none';
+    }
+
+    if (formatOverlay) {
+        closeOnBackdropClick(formatOverlay, closeCellFormatDialog);
+        formatOverlay.addEventListener('keydown', e => {
+            if (e.key === 'Escape') { e.stopPropagation(); closeCellFormatDialog(); }
+        });
+        formatOperator.addEventListener('change', updateFormatOperand);
+        document.getElementById('cellFormatCancel').addEventListener('click', closeCellFormatDialog);
+        document.getElementById('cellFormatApply').addEventListener('click', () => {
+            if (dataLoadingActive || queryDiffersFromRun(queryInput.value, lastRunSql)) {
+                formatError.textContent = 'Run the current query first so its result columns are known.';
+                return;
+            }
+            let value = formatValue.value;
+            if (formatPicker) {
+                const parsed = window.DateTimePicker.parseDateTimeInput(value, filterPickerKind(formatColumn));
+                if (parsed.error) { formatError.textContent = parsed.error; return; }
+                value = parsed.value;
+            }
+            const result = cellFormatQuery(bookmarkSourceSql(), formatColumn, resultColumns, {
+                op: formatOperator.value, value, background: formatBackground.value, text: formatText.value,
+                bold: formatBold.checked, italic: formatItalic.checked
+            }, groupingOptions());
+            if (result.error) { formatError.textContent = result.error; return; }
+            closeCellFormatDialog();
+            setQueryText(result.sql, { highlight: true }).then(updateStaleHint);
+        });
+    }
+
     // Modal error dialog shown inside the Data Viewer so a failing query is not
     // only reported through the small VS Code notification.
     const errorDialogOverlay = document.getElementById('errorDialogOverlay');
@@ -11489,114 +11572,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     if (errorDialogClose) errorDialogClose.addEventListener('click', closeErrorDialog);
     if (errorDialogOk) errorDialogOk.addEventListener('click', closeErrorDialog);
     if (errorDialogOverlay) closeOnBackdropClick(errorDialogOverlay, closeErrorDialog);
-
-    // ===== Conditional formatting =====
-    const formatOverlay = document.getElementById('cellFormatOverlay');
-    const formatRows = document.getElementById('cellFormatRules');
-    const formatError = document.getElementById('cellFormatError');
-    let formatColumn = '';
-
-    function updateCellFormat(td, column, value) {
-        const rules = formatRulesByColumn.get(column);
-        if (!rules) return;
-        for (const cls of Array.from(td.classList)) {
-            if (cls.startsWith('cf-')) td.classList.remove(cls);
-        }
-        for (const cls of cellFormatClasses(rules, value).trim().split(' ')) {
-            if (cls) td.classList.add(cls);
-        }
-    }
-
-    function addFormatRow(rule) {
-        const row = document.createElement('div');
-        row.className = 'cell-format-rule';
-        const options = entries => Array.from(entries, ([key, label]) =>
-            `<option value="${escapeAttr(key)}">${escapeHtml(label)}</option>`).join('');
-        const colors = options([['', 'Default'], ...CELL_FORMAT_COLORS.map(c => [c, c[0].toUpperCase() + c.slice(1)])]);
-        row.innerHTML = `<select data-op aria-label="Condition">${options(CELL_FORMAT_OPS)}</select>
-            <input data-value type="text" aria-label="Comparison value" placeholder="Value">
-            <input data-max type="text" aria-label="Upper bound" placeholder="Upper bound">
-            <label>Text <select data-text>${colors}</select></label>
-            <label>Background <select data-background>${colors}</select></label>
-            <label><input data-bold type="checkbox">Bold</label>
-            <label><input data-italic type="checkbox">Italic</label>
-            <button type="button" class="btn btn-sm" data-up>Move Up</button>
-            <button type="button" class="btn btn-sm btn-danger" data-remove>Remove</button>`;
-        const field = name => row.querySelector(`[data-${name}]`);
-        field('op').value = rule.op;
-        field('value').value = rule.value ?? '';
-        field('max').value = rule.max ?? '';
-        field('text').value = rule.style.text || '';
-        field('background').value = rule.style.background || '';
-        field('bold').checked = !!rule.style.bold;
-        field('italic').checked = !!rule.style.italic;
-        const updateInputs = () => {
-            const op = field('op').value;
-            field('value').hidden = op === 'null' || op === 'notNull';
-            field('max').hidden = op !== 'between';
-        };
-        field('op').addEventListener('change', updateInputs);
-        field('remove').addEventListener('click', () => row.remove());
-        field('up').addEventListener('click', () => {
-            if (row.previousElementSibling) formatRows.insertBefore(row, row.previousElementSibling);
-        });
-        updateInputs();
-        formatRows.appendChild(row);
-        return field('op');
-    }
-
-    function openCellFormatDialog(column) {
-        const warning = document.getElementById('cellFormatWarning').textContent;
-        if (warning) { showErrorDialog(warning + '\nCorrect the rule in the query bar first.'); return; }
-        if (!splitCellFormatSql(queryInput.value).body.trim()) { showErrorDialog('Enter a query first.'); return; }
-        formatColumn = column;
-        document.getElementById('cellFormatTitle').textContent = 'Conditional Formatting: ' + column;
-        formatRows.replaceChildren();
-        formatError.textContent = '';
-        const rules = formatRulesByColumn.get(column) || [{ op: 'equals', style: { bold: true } }];
-        rules.forEach(addFormatRow);
-        formatOverlay.style.display = 'flex';
-        formatRows.querySelector('select').focus();
-    }
-
-    function closeCellFormatDialog() {
-        formatOverlay.style.display = 'none';
-        queryInput.focus();
-    }
-
-    document.getElementById('cellFormatAdd').addEventListener('click', () =>
-        addFormatRow({ op: 'equals', style: { bold: true } }).focus());
-    document.getElementById('cellFormatCancel').addEventListener('click', closeCellFormatDialog);
-    closeOnBackdropClick(formatOverlay, closeCellFormatDialog);
-    formatOverlay.addEventListener('keydown', e => {
-        if (e.key === 'Escape') { e.stopPropagation(); closeCellFormatDialog(); }
-    });
-    document.getElementById('cellFormatApply').addEventListener('click', () => {
-        const rules = [];
-        for (const row of formatRows.children) {
-            const field = name => row.querySelector(`[data-${name}]`);
-            const op = field('op').value;
-            const rule = { column: formatColumn, op, style: {} };
-            if (op !== 'null' && op !== 'notNull') rule.value = field('value').value;
-            if (op === 'between') rule.max = field('max').value;
-            for (const key of ['text', 'background']) {
-                if (field(key).value) rule.style[key] = field(key).value;
-            }
-            for (const key of ['bold', 'italic']) {
-                if (field(key).checked) rule.style[key] = true;
-            }
-            const error = cellFormatRuleError(rule);
-            if (error) {
-                formatError.textContent = `Rule ${rules.length + 1}: ${error}`;
-                return;
-            }
-            rules.push(rule);
-        }
-        queryInput.value = writeColumnFormats(queryInput.value, formatColumn, rules);
-        autoSizeQueryInput();
-        recordEditHistory();
-        closeCellFormatDialog();
-    });
 
     // ===== Permanent Constraints Dialog Logic =====
     const constraintsBtn = document.getElementById('constraintsBtn');
@@ -11808,7 +11783,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             sorts: permanentSorts
         });
         closeConstraintsDialog();
-        setQueryTextAndRun(withCellFormatHeader(getDefaultQuery(), queryInput.value));
+        setQueryTextAndRun(getDefaultQuery());
     }
 
     // ===== Group Edit Logic =====
@@ -11843,7 +11818,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function generateGroupEdit(kind) {
         const sql = (queryInput.value || '').trim() || getDefaultQuery();
-        const parsed = parseGroupEditQuery(splitCellFormatSql(sql).body);
+        const parsed = parseGroupEditQuery(sql);
         if (!parsed) {
             vscode.postMessage({
                 command: 'showError',
@@ -11882,6 +11857,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // Per placeholder: the text typed and whether NULL is ticked, until applied.
     let queryParamsDraft = {};
+    let queryParamsTemplate = '';
     // Date pickers of the rows on screen, destroyed when the rows go away.
     const queryParamPickers = new Map();
 
@@ -11893,12 +11869,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // A bookmark is described in the dialog of the Bookmarked Queries panel, so
     // name, scope, statement and placeholders look the same on every surface.
-    function bookmarkQuery() {
-        // A running saved query starts from its template, so the placeholders
-        // are preserved instead of the values already filled in.
-        const source = savedQueryId && savedQueryTemplate
-            ? withCellFormatHeader(savedQueryTemplate, queryInput.value)
+    function bookmarkSourceSql() {
+        return savedQueryId && savedQueryExpansion && !queryDiffersFromRun(queryInput.value, savedQueryExpansion)
+            ? savedQueryTemplate
             : (queryInput.value || '').trim();
+    }
+
+    function usesBookmarkParameters(sql) {
+        if (!savedQueryParameters.length) return false;
+        const names = new Set(placeholderNames(sql).map(n => n.toLowerCase()));
+        return names.size === savedQueryParameters.length && savedQueryParameters.every(p => names.has(p.name.toLowerCase()));
+    }
+
+    function bookmarkQuery() {
+        const source = bookmarkSourceSql();
         if (!source) {
             showError('There is no statement to bookmark.');
             return;
@@ -11918,6 +11902,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
      */
     function openQueryParamsDialog(initial) {
         queryParamsPendingInitialRun = Boolean(initial);
+        const current = bookmarkSourceSql();
+        queryParamsTemplate = usesBookmarkParameters(current) ? current : savedQueryTemplate;
         queryParamsDraft = initialQueryParamDraft(savedQueryParameters, savedQueryValues);
         queryParamsDialogTitle.textContent = 'Parameters for "' + (tableName.textContent || 'query') + '"';
         renderQueryParamRows();
@@ -12021,7 +12007,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function updateQueryParamsPreview() {
         try {
             queryParamsPreview.textContent =
-                applyQueryParameters(withCellFormatHeader(savedQueryTemplate, queryInput.value), queryParamDraftValues(queryParamsDraft), savedQueryParameters);
+                applyQueryParameters(queryParamsTemplate, queryParamDraftValues(queryParamsDraft), savedQueryParameters);
         } catch (err) {
             queryParamsPreview.textContent = err && err.message ? err.message : String(err);
         }
@@ -12032,12 +12018,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const values = queryParamDraftValues(queryParamsDraft);
         let sql;
         try {
-            sql = applyQueryParameters(withCellFormatHeader(savedQueryTemplate, queryInput.value), values, savedQueryParameters);
+            sql = applyQueryParameters(queryParamsTemplate, values, savedQueryParameters);
         } catch (err) {
             showError(err && err.message ? err.message : String(err));
             return;
         }
         savedQueryValues = values;
+        savedQueryTemplate = queryParamsTemplate;
+        savedQueryExpansion = sql;
         if (savedQueryId) {
             vscode.postMessage({
                 command: 'saveSavedQueryValues',
@@ -12492,7 +12480,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             sql,
             schema: schema,
             table: table,
-            columns: columns
+            columns: exportColumns
         });
         closeExportDialog();
     }
@@ -12547,7 +12535,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const where = getDefaultWhere();
         const orderBy = getDefaultOrderBy();
         const alias = getDefaultTableAlias();
-        const columnList = buildSelectColumnList(columns, formatIdentifier, alias);
+        const columnList = buildSelectColumnList(resultColumns, formatIdentifier, alias);
         const fromReference = getDefaultTableReference() + (alias ? ` ${alias}` : '');
         return `SELECT ${columnList} FROM ${fromReference}`
             + (where ? ` WHERE ${where}` : '')
@@ -13557,7 +13545,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-        splitCellFormatSql, withCellFormatHeader, readCellFormatRules, writeColumnFormats, cellFormatClasses,
         CELL_DEFAULT,
         isCellDefault,
         updateDefaultAllowed,
@@ -13766,6 +13753,10 @@ if (typeof module !== 'undefined' && module.exports) {
         renameSelectColumn,
         pruneColumnState,
         selectListExpressions,
+        cellFormatProjection,
+        cellFormatClasses,
+        cellFormatOperators,
+        cellFormatQuery,
         classifySelectExpression,
         columnFilterTarget,
         mergeColumnConditions,

@@ -721,38 +721,6 @@ export function queryBarVariableNames(sql: string): string[] {
     return queryPlaceholderNames(sql);
 }
 
-/** The leading rule lines as written, including their line breaks. */
-export function cellFormatHeader(sql: string): string {
-    return /^(?:[ \t\r\n]*--[ \t]+@cell-format\b[^\r\n]*(?:\r\n|[\n\r]|$))+/.exec(sql)?.[0] ?? '';
-}
-
-/** Find the first real rule comment, not text inside an unrelated block comment. */
-export function cellFormatHeaderStart(prefix: string): number {
-    if (!prefix.includes('@cell-format')) return -1;
-    let first = -1;
-    let i = 0;
-    while (i < prefix.length) {
-        if (/\s/.test(prefix[i])) { i++; continue; }
-        if (prefix.startsWith('--', i)) {
-            const nl = prefix.indexOf('\n', i + 2);
-            const end = nl === -1 ? prefix.length : nl + 1;
-            if (first === -1 && /^--[ \t]+@cell-format\b/.test(prefix.slice(i, end))) first = i;
-            i = end;
-        } else if (prefix.startsWith('/*', i)) {
-            let depth = 1;
-            i += 2;
-            while (depth && i < prefix.length) {
-                if (prefix.startsWith('/*', i)) { depth++; i += 2; }
-                else if (prefix.startsWith('*/', i)) { depth--; i += 2; }
-                else i++;
-            }
-        } else {
-            return -1;
-        }
-    }
-    return first;
-}
-
 /**
  * The statement at the cursor (or the selection) as it stands in the text, for
  * a tool that rewrites it in place: its `[start, end)` offsets, its text and
@@ -819,13 +787,7 @@ export function selectStatementRange(
             start += forQuery.start;
         } else {
             const selIdx = firstSelectOrWithIndex(stmtTokens);
-            if (selIdx > 0) {
-                // View Data, bookmarking and Apply to File share this range.
-                // Keep the viewer's rule lines with their SELECT, not with the
-                // preceding statement or surrounding PL/pgSQL scaffolding.
-                const header = cellFormatHeaderStart(stmt.slice(0, selIdx));
-                start += header < 0 ? selIdx : header;
-            }
+            if (selIdx > 0) start += selIdx;
         }
     }
 

@@ -125,14 +125,6 @@ test('a file without a statement has none', () => {
 
 // ===== isResultQuery / queryViewTitle =====
 
-test('script runs keep the formatting header on its query without hiding export instructions', () => {
-    const query = '-- @cell-format {"column":"x","op":"null","style":{"bold":true}}\nSELECT 1 AS x';
-    assert.deepEqual(splitStatements(`SELECT 0;\n${query};\nSELECT 2;`), ['SELECT 0', query, 'SELECT 2']);
-    assert.equal(isResultQuery(query), true);
-    assert.equal(queryViewTitle(query), 'View Data: SELECT 1 AS x');
-    assert.deepEqual(splitStatements(`-- @export csv file=x.csv\n${query};`), ['SELECT 1 AS x']);
-});
-
 test('isResultQuery accepts the queries whose rows are worth a look', () => {
     assert.equal(isResultQuery(SELECT), true);
     assert.equal(isResultQuery(SET_CONFIG), true);

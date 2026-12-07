@@ -4,7 +4,9 @@ import path from 'node:path';
 import fs from 'node:fs';
 
 const {
-    splitCellFormatSql, readCellFormatRules, writeColumnFormats, withCellFormatHeader, cellFormatClasses,
+    cellFormatProjection,
+    cellFormatClasses,
+    cellFormatQuery,
     stripTrailingLimitOffset,
     parseSqlForWhere,
     findTopLevelKeywordIndex,
@@ -64,47 +66,52 @@ const {
     buildGroupEditSql
 } = require(path.join(__dirname, '../../../src/webview/tableView.js'));
 
-// ===== Conditional formatting =====
+// ===== SQL conditional formatting =====
 
-test('column rules survive query rewrites and reopening without changing the saved parameter template', () => {
-    const body = 'SELECT amount AS balance, state FROM accounts WHERE id = :id';
-    const text = { column: 'state', op: 'contains', value: 'due;\n:id', style: { background: 'orange' } };
-    const num = { column: 'balance', op: 'lt', value: 0, style: { text: 'red', bold: true } };
-    const sql = writeColumnFormats(writeColumnFormats(body, 'state', [text]), 'balance', [num]);
-    const where = assembleWhereQuery(parseSqlForWhere(sql), ['id = :id', 'amount < 10']);
-    const sorted = assembleOrderQuery(parseSqlForOrder(where).base, ['balance DESC']);
-    const saved = withCellFormatHeader(body, sorted);
-    assert.deepEqual(readCellFormatRules(splitCellFormatSql(saved).header), [text, num]);
-    assert.equal(splitCellFormatSql(sorted).body, body + ' AND amount < 10 ORDER BY balance DESC');
-    assert.equal(splitCellFormatSql(saved).body, body);
-    assert.equal(writeColumnFormats(writeColumnFormats(saved, 'state', []), 'balance', []), body);
-    assert.equal(splitCellFormatSql("SELECT $$\n-- @cell-format {}\n$$").header, '');
+test('timestamp formatting compares the source, preserving the alias, CTE, parameter and trailing comment', () => {
+    const column = { name: 'Start Date', dataType: 'timestamp with time zone' };
+    const prefix = 'WITH q AS (SELECT * FROM appointments WHERE tenant = :tenant) SELECT q.starts_at AS "Start Date", '
+        + "(SELECT 'from, when') AS note";
+    const suffix = ' -- keep this\nFROM q ORDER BY 1;';
+    const result = cellFormatQuery(prefix + suffix, column, [column, { name: 'note' }], { op: 'past', background: 'orange' });
+    assert.equal(result.sql, prefix + ', CASE WHEN q.starts_at < CURRENT_TIMESTAMP THEN \'background:orange\' END AS "format_Start Date"' + suffix);
 });
 
-test('conditional styles use raw values, exact numeric bounds and the first matching rule', () => {
-    const rules = [
-        { op: 'null', style: { italic: true } },
-        { op: 'between', value: '9007199254740993', max: '9007199254740993.5', style: { bold: true } },
-        { op: 'gte', value: '9007199254740993', style: { text: 'green' } },
-        { op: 'eq', value: '0.00', style: { background: 'blue' } },
-        { op: 'equals', value: 'NULL', style: { text: 'red' } }
+test('adding a formatting rule to a wildcard result keeps the old SQL rule as the fallback', () => {
+    const deadline = { name: 'deadline', dataType: 'timestamptz' };
+    const old = "CASE WHEN a.deadline IS NULL THEN 'italic' END";
+    const result = cellFormatQuery(`SELECT a.*, ${old} AS format_deadline FROM appointments a`,
+        deadline, [deadline, { name: 'format_deadline' }], { op: 'past', background: 'red', bold: true });
+    assert.equal(result.sql, `SELECT a.*, CASE WHEN a.deadline < CURRENT_TIMESTAMP THEN 'background:red;bold' ELSE (${old}) END AS format_deadline FROM appointments a`);
+});
+
+test('the formatting dialog quotes comparison text and declines ambiguous or unsafe rewrites', () => {
+    const column = { name: 'label', dataType: 'text' };
+    const build = (sql: string, raw = [column]) => cellFormatQuery(sql, column, raw, { op: 'eq', value: "O'Brien", text: 'blue' });
+    assert.equal(build('SELECT label FROM t').sql, "SELECT label, CASE WHEN label = 'O''Brien' THEN 'text:blue' END AS format_label FROM t");
+    for (const sql of ['SELECT label FROM a UNION SELECT label FROM b', 'SELECT label FROM a; SELECT label FROM b',
+        'SELECT random() AS label FROM a']) {
+        assert.ok(build(sql).error);
+    }
+    assert.ok(build('SELECT * FROM a', [column, column]).error);
+    assert.ok(cellFormatQuery('SELECT label FROM a', column, [column], { op: 'past', background: 'red' }).error);
+});
+
+test('the grid hides only unique companions and applies only allowlisted styles from the same row', () => {
+    const raw = ['format_deadline', 'format_orphan', 'deadline', 'x', 'x_2', 'format_x', 'format_format_deadline']
+        .map(name => name === 'x_2' ? { name, originalName: 'x' } : { name });
+    const { columns, helpers } = cellFormatProjection(raw);
+    assert.deepEqual(columns.map((c: { name: string }) => c.name),
+        ['format_orphan', 'deadline', 'x', 'x_2', 'format_x', 'format_format_deadline']);
+    const rows = [
+        { deadline: '2000-01-01', format_deadline: 'background:orange;text:red;bold;italic' },
+        { deadline: '2100-01-01', format_deadline: null },
+        { deadline: null, format_deadline: 'background:url(x);cell-modified' }
     ];
-    assert.equal(cellFormatClasses(rules, null), ' cf-italic');
-    assert.equal(cellFormatClasses(rules, 'NULL'), ' cf-text cf-text-red');
-    assert.equal(cellFormatClasses(rules, 0), ' cf-bg cf-bg-blue');
-    assert.equal(cellFormatClasses(rules, ''), '');
-    assert.equal(cellFormatClasses(rules, '9007199254740992.99'), '');
-    assert.equal(cellFormatClasses(rules, '9007199254740993.50'), ' cf-bold');
-    assert.equal(cellFormatClasses(rules, '9007199254740994'), ' cf-text cf-text-green');
-});
-
-test('invalid format instructions identify the line and cannot inject a style', () => {
-    const rule = { column: 'note', op: 'contains', value: 'todo', style: { text: 'red" onclick="bad' } };
-    assert.throws(() => readCellFormatRules('\r\n-- @cell-format ' + JSON.stringify(rule)), /line 2:.*theme color/);
-    assert.throws(() => readCellFormatRules('-- @cell-format {'), /line 1:/);
-    assert.throws(() => readCellFormatRules('-- @cell-format ' + JSON.stringify({
-        ...rule, op: 'between', value: '10', max: '9', style: { italic: true }
-    })), /upper bound/);
+    const helper: 'format_deadline' = helpers.get('deadline');
+    assert.deepEqual(rows.map(row => cellFormatClasses(row[helper])),
+        ['cf-bg cf-bg-orange cf-text cf-text-red cf-bold cf-italic', '', '']);
+    assert.equal(raw[0].name, 'format_deadline');
 });
 
 // ===== 0.2.0: "Load More" for custom queries (stripTrailingLimitOffset) =====

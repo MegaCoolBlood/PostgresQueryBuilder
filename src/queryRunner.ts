@@ -46,13 +46,13 @@ const SYSTEM_SCHEMAS_SQL = `'pg_catalog', 'information_schema', 'pg_toast'`;
  * column is selected through, read from the select list of `sql`. Every other
  * field is returned unchanged, so a result without duplicates is untouched.
  */
-export function uniqueFieldNames<T extends { name: string }>(fields: ReadonlyArray<T>, sql?: string): T[] {
+export function uniqueFieldNames<T extends { name: string }>(fields: ReadonlyArray<T>, sql?: string): (T & { originalName?: string })[] {
     const names = disambiguateColumnNames(
         fields.map((f) => f.name),
         sql ? selectListQualifiers(sql) : null
     );
     return fields.map((field, index) => (
-        names[index] === field.name ? field : { ...field, name: names[index] }
+        names[index] === field.name ? field : { ...field, originalName: field.name, name: names[index] }
     ));
 }
 

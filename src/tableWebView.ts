@@ -28,7 +28,7 @@ import { ExportCancelledError, ExportTracker, notificationProgress } from './exp
 import { getJoinBuilderAssets } from './joinDialog';
 import { addBuilderTables, builderSqlFromState, builderTableRefs, loadBuilderMetadata, type QueryViewOptions } from './dataViewerBuilder';
 import type { ApplyTarget } from './applyToDocument';
-import { cellFormatHeader, queryBarVariableNames } from './selectStatementExtractor';
+import { queryBarVariableNames } from './selectStatementExtractor';
 import * as path from 'path';
 import * as fs from 'fs';
 
@@ -111,6 +111,7 @@ export interface SelectHistorySink {
 /** Minimal shape of a `pg` field descriptor used to build result columns. */
 export interface ResultFieldInfo {
     name: string;
+    originalName?: string;
     dataTypeID: number;
     /** Postgres type modifier (`varchar(5)` -> 9, no modifier -> -1). */
     dataTypeModifier?: number;
@@ -121,6 +122,7 @@ export interface ResultFieldInfo {
 /** A Data Viewer column as posted to the webview. */
 export interface ResultColumn {
     name: string;
+    originalName?: string;
     dataType: string;
     /** Type including its modifier, e.g. `character varying(5)`, `numeric(10,2)`. */
     fullType: string;
@@ -152,6 +154,7 @@ export function buildCustomResultColumns(
         const dataType = typeMap[f.dataTypeID] || '';
         return {
             name: f.name,
+            ...(f.originalName !== undefined ? { originalName: f.originalName } : {}),
             dataType,
             fullType: fullTypeMap[`${f.dataTypeID}:${f.dataTypeModifier ?? -1}`] || dataType,
             isNullable: true,
@@ -1892,13 +1895,8 @@ export class TableWebViewManager {
             });
         };
         const existing = typeof message.id === 'string' && message.id ? store.get(message.id) : undefined;
-        const header = cellFormatHeader(sql);
-        const storedHeader = existing ? cellFormatHeader(existing.sql) : '';
         ManageBookmarksPanel.show(store, existing
-            ? {
-                id: existing.id, onSaved,
-                editSql: header === storedHeader ? undefined : header + existing.sql.slice(storedHeader.length)
-            }
+            ? { id: existing.id, onSaved, editSql: sql === existing.sql ? undefined : sql }
             : {
                 draft: {
                     name: typeof message.name === 'string' ? message.name : '',
