@@ -389,7 +389,13 @@ const vscodeStub = {
     // The namespace object must exist before a module under test copies it via
     // `import * as vscode`; tests replace the member, never the namespace.
     commands: {
-        executeCommand: (..._args: any[]): Promise<any> => Promise.resolve(undefined)
+        executeCommand: (..._args: any[]): Promise<any> => Promise.resolve(undefined),
+        registerCommand: (_command: string, _callback: (...args: any[]) => any) => ({ dispose() {} })
+    },
+    debug: {
+        registerDebugAdapterDescriptorFactory: (_type: string, _factory: any) => ({ dispose() {} }),
+        registerDebugConfigurationProvider: (_type: string, _provider: any) => ({ dispose() {} }),
+        onDidStartDebugSession: (_listener: any) => ({ dispose() {} })
     },
     env: {
         appName: 'Visual Studio Code',
