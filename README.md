@@ -422,17 +422,28 @@ The dialog writes ordinary SQL that you can edit, bookmark or save in a file:
 
 ```sql
 SELECT starts_at AS start_date,
-       CASE WHEN starts_at < CURRENT_TIMESTAMP THEN 'background:orange' END AS format_start_date
+       CASE WHEN starts_at < CURRENT_TIMESTAMP
+            THEN 'background-color: color-mix(in srgb, var(--vscode-charts-orange) 25%, transparent)'
+       END AS format_start_date
 FROM appointments;
 ```
 
 The helper's suffix matches the **output name** (`start_date`); the condition
 uses the source column (`starts_at`). You can write any PostgreSQL expression
 for the helper, including a `CASE` with several `WHEN` branches. The first true
-branch wins. A `NULL` helper leaves the cell unstyled. Combine directives with
-semicolons, e.g. `background:orange;text:red;bold;italic`. Both color directives
-accept `red`, `orange`, `yellow`, `green`, `blue` or `purple` from the theme.
-Unrecognized directives are ignored, never treated as CSS.
+branch wins. A `NULL` helper leaves the cell unstyled. The helper's value is
+CSS, which the grid applies to the cell as written. For example,
+`'color: var(--vscode-charts-red); font-weight: bold'` shows the value in the
+theme's red and in bold.
+
+The dialog offers only formats that work with the color theme. **Background**
+and **Text** use red, orange, yellow, green, blue or purple from the theme's
+chart colors. A background is a light tint of that color, so the text stays
+readable. **Bold** and **Italic** are also available. A selected cell still
+shows the selection colors, and an edited cell its edit marker. A text color
+also colors the `NULL` marker. CSS you write yourself is your responsibility:
+`!important` hides the selection and edit markers, and properties such as
+`display` or `position` can break the grid's layout.
 
 The grid hides a helper only if it and its target have unique SQL output names
 and the target is visible. Grid copies use visible columns; exports include the
