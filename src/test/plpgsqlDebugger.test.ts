@@ -1,9 +1,10 @@
 import './helpers/vscodeMock';
+import { vscodeStub } from './helpers/vscodeMock';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { scanSqlText } from '../repositoryScanner';
 import { checkTargets } from '../plpgsqlCheck';
-import { PlpgsqlDebugSession, callTemplate, sameSource, targetAtLine, type DebugClient, type DebugEnvironment } from '../plpgsqlDebugger';
+import { DEBUG_TYPE, PlpgsqlDebugSession, callTemplate, registerDebugger, sameSource, targetAtLine, type DebugClient, type DebugEnvironment } from '../plpgsqlDebugger';
 
 // ===== pure helpers =====
 
@@ -197,9 +198,10 @@ test('a function whose repository body differs is shown from the database; a bre
     await d.request('setBreakpoints', { source: { path: '/repo/f.sql' }, breakpoints: [{ line: 3 }] });
     await d.request('configurationDone');
     await launch;
-    await d.event('stopped');
+    assert.equal((await d.event('stopped')).body!.reason, 'entry');
     const frame = (await d.request('stackTrace', { threadId: 1 })).body!.stackFrames[0];
     assert.equal(frame.source.origin, 'database');
+    assert.equal(frame.source.presentationHint, undefined, 'VS Code opens no deemphasized frame on a stop on entry');
     assert.equal(frame.line, 2);
     const source = (await d.request('source', { source: { sourceReference: frame.source.sourceReference } })).body!;
     assert.equal(source.content, BODY);
@@ -257,4 +259,48 @@ test('a step that takes long is reported, and Stop cancels the running statement
     assert.ok(!f.proxy.sent.some(s => s.includes('pldbg_abort_target')), 'a running target cannot be aborted through pldbgapi');
     assert.equal(f.target.ended && f.proxy.ended, true);
     assert.ok(!d.messages.some(m => m.event === 'output' && /lost the target/.test(String(m.body!.output))));
+});
+
+// ===== registerDebugger =====
+
+test('starting a PL/pgSQL debug session opens the Run and Debug view, unless debug.openDebug is neverOpen', async (t) => {
+    const originals = {
+        onDidStartDebugSession: vscodeStub.debug.onDidStartDebugSession,
+        executeCommand: vscodeStub.commands.executeCommand,
+        getConfiguration: vscodeStub.workspace.getConfiguration
+    };
+    t.after(() => {
+        vscodeStub.debug.onDidStartDebugSession = originals.onDidStartDebugSession;
+        vscodeStub.commands.executeCommand = originals.executeCommand;
+        vscodeStub.workspace.getConfiguration = originals.getConfiguration;
+    });
+    let started: (session: { type: string }) => void = () => undefined;
+    vscodeStub.debug.onDidStartDebugSession = (listener: typeof started) => {
+        started = listener;
+        return { dispose() {} };
+    };
+    const commands: unknown[][] = [];
+    vscodeStub.commands.executeCommand = (...args: unknown[]) => { commands.push(args); return Promise.resolve(undefined); };
+    let openDebug = 'openOnDebugBreak';
+    vscodeStub.workspace.getConfiguration = ((section?: string) => ({
+        get: (key: string, defaultValue?: unknown) => (section === 'debug' && key === 'openDebug' ? openDebug : defaultValue)
+    })) as typeof originals.getConfiguration;
+
+    registerDebugger({ subscriptions: [] } as never, {
+        env: fake().env,
+        isConnected: () => false,
+        pickRoutine: async () => undefined,
+        entryOfStatement: async () => undefined,
+        state: {} as never,
+        onDidChangeConnection: () => ({ dispose() {} })
+    }, ['sql']);
+    const opened = () => commands.filter(c => c[0] === 'workbench.view.debug').length;
+
+    started({ type: 'node' });
+    assert.equal(opened(), 0, 'another debugger keeps VS Code\'s behaviour');
+    started({ type: DEBUG_TYPE });
+    assert.equal(opened(), 1);
+    openDebug = 'neverOpen';
+    started({ type: DEBUG_TYPE });
+    assert.equal(opened(), 1);
 });

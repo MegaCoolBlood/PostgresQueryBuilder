@@ -554,10 +554,14 @@ export class PlpgsqlDebugSession implements vscode.DebugAdapter {
         return mapping;
     }
 
+    /**
+     * Never `presentationHint: 'deemphasize'`: VS Code opens no deemphasized
+     * frame on a stop on entry, so the routine would only appear after a step.
+     */
     private sourceOf(mapping: SourceMapping): Record<string, unknown> {
         return mapping.kind === 'file'
             ? { name: mapping.path.split(/[\\/]/).pop(), path: mapping.path }
-            : { name: mapping.name, sourceReference: mapping.reference, presentationHint: 'deemphasize', origin: 'database' };
+            : { name: mapping.name, sourceReference: mapping.reference, origin: 'database' };
     }
 
     /** The DAP line (1-based) of line `lineno` of a function. */
@@ -776,6 +780,13 @@ export function registerDebugger(context: vscode.ExtensionContext, deps: DebugDe
                 }
                 return config;
             }
+        }),
+        // By default VS Code opens the Run and Debug view only when a breakpoint
+        // is hit, and the first stop of a session is its entry.
+        vscode.debug.onDidStartDebugSession(session => {
+            if (session.type !== DEBUG_TYPE) return;
+            if (vscode.workspace.getConfiguration('debug').get<string>('openDebug') === 'neverOpen') return;
+            vscode.commands.executeCommand('workbench.view.debug').then(undefined, (err: unknown) => Logger.error('Debugger.openDebugView', err));
         }),
         vscode.commands.registerCommand('postgresQueryBuilder.debugFunction', async (arg?: unknown) => {
             if (!(await ensureAvailable())) return;
