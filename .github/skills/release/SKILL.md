@@ -1,9 +1,9 @@
 ---
+name: release
 description: "Cut a release of the PostgreSQL Query Booster extension: run the tests, write the CHANGELOG entry in house style, refresh the README, bump the version and package the VSIX."
+disable-model-invocation: true
 argument-hint: "patch | minor | major"
-agent: "agent"
 ---
-
 Release the extension. The argument selects the bump level (`patch` when omitted).
 
 Work through the steps in order and stop at the checkpoint.
